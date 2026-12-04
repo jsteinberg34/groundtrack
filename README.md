@@ -250,9 +250,6 @@ run_pipeline(..., providers="auto")
 
 # Explicit - exactly these, in this order, no region filtering
 run_pipeline(..., providers=("SCEDC", "NCEDC", "EARTHSCOPE"))
-
-# Auto plus one more, always queried regardless of region
-run_pipeline(..., extra_providers=("IRISPH5",))
 ```
 
 Providers are ordered by how many stations they hold inside each box, with
