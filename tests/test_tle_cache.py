@@ -19,7 +19,7 @@ import pytest
 import groundtrack
 from groundtrack.track import TLECacheNotice, TLEUnavailableError, fetch_tle_best_before_cached
 
-from conftest import FakeSpaceTrack, make_tle_variant, write_legacy_cache_file
+from conftest import FakeSpaceTrack, make_tle_variant, tle_checksum, write_legacy_cache_file
 
 # Most tests use a fresh cache folder, which correctly emits TLECacheNotice;
 # keep that out of the run summary. The notice tests capture it explicitly.
@@ -760,3 +760,195 @@ def test_error_and_notice_types_are_exported_from_the_package():
     assert groundtrack.TLEUnavailableError is TLEUnavailableError
     assert issubclass(TLECacheNotice, UserWarning)
     assert groundtrack.TLECacheNotice is TLECacheNotice
+
+
+# --------------------------------------------------------------------------- #
+# Defensive branches: unusual inputs, I/O failures and platform differences
+# --------------------------------------------------------------------------- #
+
+def _with_valid_checksum(line):
+    return line[:68] + str(tle_checksum(line))
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("short_line", "checksum is wrong"),
+    ("non_ascii", "non-ASCII"),
+    ("day_zero", "cannot be read"),
+    ("day_not_a_number", "cannot be read"),
+])
+def test_validate_tle_names_each_problem(shenzhou15_tle, case, reason):
+    from groundtrack.track import _validate_tle
+
+    l1, l2 = shenzhou15_tle
+    if case == "short_line":
+        l1 = l1[:60]
+    elif case == "non_ascii":
+        l1 = l1[:24] + "é" + l1[25:]
+    elif case == "day_zero":
+        l1 = _with_valid_checksum(l1[:20] + "000.50000000" + l1[32:])
+    elif case == "day_not_a_number":
+        l1 = _with_valid_checksum(l1[:20] + "0a3.24345303" + l1[32:])
+
+    assert reason in _validate_tle(l1, l2, NORAD)
+
+
+def test_folder_sync_failure_does_not_fail_the_save(tmp_path, monkeypatch):
+    # Some file systems refuse to sync a folder; the file itself is already
+    # synced, so the save still succeeds.
+    from groundtrack import track
+
+    real_fsync, calls = track.os.fsync, []
+
+    def fsync(fd):
+        calls.append(fd)
+        if len(calls) == 2:          # 1: the file, 2: its folder
+            raise OSError("not supported")
+        return real_fsync(fd)
+    monkeypatch.setattr(track.os, "fsync", fsync)
+
+    target = tmp_path / "out.json"
+    track._atomic_write_text(target, "saved")
+
+    assert target.read_text(encoding="utf-8") == "saved"
+    assert len(calls) == 2
+
+
+def _patch_lock_open(monkeypatch, effects):
+    """Make the next opens of a .lock file raise the given exceptions in
+    turn; after that, and for every other file, os.open behaves normally."""
+    from groundtrack import track
+
+    real_open, pending = track.os.open, list(effects)
+
+    def fake_open(path, flags, *args, **kwargs):
+        if str(path).endswith(".lock") and pending:
+            raise pending.pop(0)
+        return real_open(path, flags, *args, **kwargs)
+    monkeypatch.setattr(track.os, "open", fake_open)
+
+
+def test_lock_released_between_attempt_and_check_is_retried(tmp_path, monkeypatch):
+    from groundtrack import track
+
+    # Another run's lock vanished between our failed create and our stat.
+    _patch_lock_open(monkeypatch, [FileExistsError()])
+    monkeypatch.setattr(track, "_TLE_LOCK_POLL_SECONDS", 0.0)
+
+    with track._object_lock(tmp_path, NORAD, T0):
+        assert (tmp_path / f"norad{NORAD}.lock").exists()
+    assert not (tmp_path / f"norad{NORAD}.lock").exists()
+
+
+def test_permission_error_on_posix_is_raised_not_retried(tmp_path, monkeypatch):
+    from groundtrack import track
+
+    monkeypatch.setattr(track.os, "name", "posix")
+    _patch_lock_open(monkeypatch, [PermissionError("read-only cache folder")])
+
+    with pytest.raises(PermissionError, match="read-only"):
+        with track._object_lock(tmp_path, NORAD, T0):
+            pass
+
+
+def test_windows_retries_a_lock_that_is_being_deleted(tmp_path, monkeypatch):
+    # Windows raises PermissionError while another process deletes its lock.
+    from groundtrack import track
+
+    lock = tmp_path / f"norad{NORAD}.lock"
+    lock.write_text("pid 1\n", encoding="utf-8")
+    monkeypatch.setattr(track.os, "name", "nt")
+    _patch_lock_open(monkeypatch, [PermissionError("being deleted")])
+    monkeypatch.setattr(track.time, "sleep", lambda s: lock.unlink(missing_ok=True))
+
+    with track._object_lock(tmp_path, NORAD, T0):
+        assert lock.exists()          # acquired on the retry
+    assert not lock.exists()
+
+
+def test_windows_permission_error_without_a_lock_is_raised(tmp_path, monkeypatch):
+    # No lock file exists, so the PermissionError is real (e.g. a read-only
+    # folder) and must not turn into a 60 s wait blamed on another run.
+    from groundtrack import track
+
+    monkeypatch.setattr(track.os, "name", "nt")
+    _patch_lock_open(monkeypatch, [PermissionError("access denied")])
+
+    with pytest.raises(PermissionError, match="access denied"):
+        with track._object_lock(tmp_path, NORAD, T0):
+            pass
+
+
+def test_request_record_keeps_earlier_entries(tmp_path):
+    from groundtrack import track
+
+    record = tmp_path / f"norad{NORAD}.json"
+    track._append_request_record(record, NORAD, {"outcome": "empty"})
+    track._append_request_record(record, NORAD, {"outcome": "ok"})
+
+    assert [r["outcome"] for r in json.loads(record.read_text(encoding="utf-8"))["requests"]] \
+        == ["empty", "ok"]
+
+
+def test_non_text_answer_is_treated_as_text(tmp_path):
+    fake = FakeSpaceTrack(["not", "a", "tle"])     # neither str, bytes nor None
+
+    with pytest.raises(TLEUnavailableError):
+        _fetch(fake, tmp_path)
+    assert _record(tmp_path)["requests"][0]["outcome"] == "empty"
+    assert fake.n_requests == 1
+
+
+def test_failure_to_record_an_error_keeps_the_original_error(tmp_path, monkeypatch, shenzhou15_tle):
+    from groundtrack import track
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(track, "_validate_tle", broken)
+    monkeypatch.setattr(track, "_append_request_record", broken)
+
+    with pytest.raises(OSError, match="disk full"):
+        _fetch(FakeSpaceTrack("\n".join(shenzhou15_tle)), tmp_path)
+    assert not (tmp_path / "tle" / f"norad{NORAD}.json").exists()
+
+
+def test_naive_window_start_is_treated_as_utc(tmp_path, shenzhou15_tle):
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+
+    l1, l2, path = _fetch(_NoClient(), tmp_path, t0=T0.replace(tzinfo=None))
+
+    assert (l1, l2) == shenzhou15_tle
+    assert path.name == "norad56873_t020240402T084000Z_lb7d.tle"   # same exact key
+
+
+def test_build_track_metadata_records_the_normalised_id(tmp_path, shenzhou15_tle):
+    from groundtrack import track
+
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+    meta_dir = tmp_path / "run"
+
+    track.build_track_from_norad(
+        56873.0, T0, T0 + timedelta(minutes=1), tmp_path, save_metadata_dir=meta_dir
+    )
+
+    meta = json.loads((meta_dir / "track_metadata.json").read_text(encoding="utf-8"))
+    assert meta["norad_id"] == NORAD and isinstance(meta["norad_id"], int)
+    assert meta["line1"] == shenzhou15_tle[0]
+
+
+def test_folder_sync_is_skipped_on_windows(tmp_path, monkeypatch):
+    # Windows cannot open a folder to sync it; the save must not try.
+    from groundtrack import track
+
+    real_open, opened = track.os.open, []
+
+    def open_(path, flags, *args, **kwargs):
+        opened.append(path)
+        return real_open(path, flags, *args, **kwargs)
+    monkeypatch.setattr(track.os, "name", "nt")
+    monkeypatch.setattr(track.os, "open", open_)
+
+    target = tmp_path / "out.json"
+    track._atomic_write_text(target, "saved")
+
+    assert target.read_text(encoding="utf-8") == "saved"
+    assert tmp_path not in opened
