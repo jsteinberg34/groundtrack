@@ -24,9 +24,10 @@ from .io import get_tle_cache_dir, get_tle_cache_path, write_json
 #   - gp_history: one request per object for the object's lifetime. "Once you
 #     download an object's history, you need to store it on your own servers;
 #     do not download it again."
-#   - under 30 requests per minute and 300 per hour; logins are throttled
-#     separately; accounts that exceed the limits may be suspended, repeat
-#     offenders permanently.
+#   - under 30 requests per minute and 300 per hour; accounts that exceed the
+#     limits may be suspended, repeat offenders permanently.
+# Separately, from experience rather than the published limits: many logins
+# in a short period can lock an account out for a while.
 # The TLE cache below is how groundtrack keeps to the first rule. The same
 # limits are explained for users in docs/spacetrack.rst; update both together.
 SPACETRACK_DOCS_URL = "https://groundtrack.readthedocs.io/en/latest/spacetrack.html"
@@ -82,8 +83,8 @@ class _LazySpaceTrackClient:
     """
     Stands in for a SpaceTrackClient and creates the real one (a login) only
     when a request is actually sent. A run served from the TLE cache then needs
-    no credentials and never logs in; Space-Track throttles logins separately
-    from requests.
+    no credentials and never logs in. (Many logins in a short period can lock
+    an account out; this is from experience, not Space-Track's published limits.)
     """
 
     def __init__(self, username: str | None, password: str | None):
@@ -93,11 +94,15 @@ class _LazySpaceTrackClient:
 
     def __getattr__(self, name):
         # Only reached for attributes not set in __init__, i.e. client methods.
-        if self._client is None:
-            self._client = load_spacetrack_client(
-                username=self._username, password=self._password
-            )
-        return getattr(self._client, name)
+        # Private and special names never log in: copy, pickle and introspection
+        # probe those, sometimes before __init__ has run.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        client = self.__dict__.get("_client")
+        if client is None:
+            client = load_spacetrack_client(username=self._username, password=self._password)
+            self.__dict__["_client"] = client
+        return getattr(client, name)
 
 
 def _normalize_norad_id(norad_id) -> int:
@@ -301,8 +306,7 @@ def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetim
         return None
 
     # The object used its request but no TLE file of it is left.
-    requests = record.get("requests") or [{}]
-    last = requests[-1]
+    last = record["requests"][-1]
     when = last.get("requested_utc", "an earlier run")
     if last.get("outcome") == "ok":
         reason = (f"its TLE file {tle_dir / str(last.get('file'))} is missing. Restore it from "
@@ -330,7 +334,9 @@ def _read_record(record_path: Path, norad_id: int, analysis_start_utc: datetime)
         return None
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
-        if not isinstance(record, dict) or not isinstance(record.get("requests"), list):
+        requests = record.get("requests") if isinstance(record, dict) else None
+        if not (isinstance(requests, list) and requests
+                and all(isinstance(r, dict) for r in requests)):
             raise ValueError("not a groundtrack request record")
     except ValueError as exc:
         raise TLEUnavailableError(
@@ -386,7 +392,7 @@ _TLE_LOCK_POLL_SECONDS = 0.2
 
 
 @contextmanager
-def _object_lock(tle_dir: Path, norad_id: int):
+def _object_lock(tle_dir: Path, norad_id: int, analysis_start_utc: datetime):
     """
     Hold ``norad{N}.lock`` while checking the cache and sending the request,
     so two runs on the same object at once send one request between them.
@@ -395,32 +401,48 @@ def _object_lock(tle_dir: Path, norad_id: int):
     on macOS, Linux and Windows without extra dependencies.
     """
     lock_path = tle_dir / f"norad{norad_id}.lock"
+    not_sent = (f"groundtrack has not sent a Space-Track request, because Space-Track "
+                f"allows one history request per object and another run may be sending it. ")
     deadline = time.monotonic() + TLE_LOCK_WAIT_SECONDS
     while True:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as exc:
+            # Windows reports a lock file that is being deleted as PermissionError.
+            if isinstance(exc, PermissionError) and os.name != "nt":
+                raise
             try:
                 age = time.time() - lock_path.stat().st_mtime
-            except FileNotFoundError:
-                continue  # released between our attempt and the stat; try again
+            except (FileNotFoundError, PermissionError):
+                age = 0.0  # released (or being released) since our attempt
             if age > TLE_LOCK_STALE_SECONDS:
                 raise TLEUnavailableError(
                     f"The lock file {lock_path} is {age / 60:.0f} minutes old. Another run "
                     f"may have stopped while requesting NORAD {norad_id} from Space-Track. "
                     f"If no other groundtrack run is using this cache, delete the lock file "
-                    f"and run again."
+                    f"and run again. " + not_sent
+                    + _supply_hint(norad_id, analysis_start_utc, tle_dir)
                 ) from None
             if time.monotonic() > deadline:
                 raise TLEUnavailableError(
                     f"Waited {TLE_LOCK_WAIT_SECONDS:.0f} s for another run to finish its "
                     f"Space-Track request for NORAD {norad_id} (lock file {lock_path}). "
-                    f"Run again once it has finished."
+                    f"Run again once it has finished. " + not_sent
+                    + _supply_hint(norad_id, analysis_start_utc, tle_dir)
                 ) from None
             time.sleep(_TLE_LOCK_POLL_SECONDS)
             continue
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(f"pid {os.getpid()} at {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}\n")
+        # Created: from here on the lock file must not outlive this function,
+        # even if writing its note fails or the run is interrupted.
+        try:
+            try:
+                os.write(fd, (f"pid {os.getpid()} at "
+                              f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}\n").encode())
+            finally:
+                os.close(fd)
+        except BaseException:
+            lock_path.unlink(missing_ok=True)
+            raise
         break
     try:
         yield
@@ -584,7 +606,7 @@ def fetch_tle_best_before_cached(
     # 2) Nothing cached: the object's one history request, cached and recorded.
     # Under the object's lock, and checked again once it is held, because
     # another run may have fetched the object while this one waited.
-    with _object_lock(tle_dir, norad_id):
+    with _object_lock(tle_dir, norad_id, analysis_start_utc):
         cached = _lookup_cached_tle(tle_dir, norad_id, analysis_start_utc, cache_path)
         if cached is not None:
             return cached

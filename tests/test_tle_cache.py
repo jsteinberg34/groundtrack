@@ -374,6 +374,25 @@ def test_corrupt_record_raises_naming_it(tmp_path):
         _fetch(_NoClient(), tmp_path)
 
 
+@pytest.mark.parametrize("contents", ["[]", "{}", '{"requests": []}', '{"requests": [1]}'])
+def test_malformed_record_shapes_raise_naming_it(tmp_path, contents):
+    record = tmp_path / "tle" / f"norad{NORAD}.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(TLEUnavailableError, match=record.name):
+        _fetch(_NoClient(), tmp_path)
+
+
+def test_mismatched_catalog_numbers_between_lines_are_named(tmp_path, shenzhou15_tle):
+    l1, _ = shenzhou15_tle
+    _, other_l2 = make_tle_variant(*shenzhou15_tle, catalog="56874")
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, l1, other_l2)
+
+    with pytest.raises(TLEUnavailableError, match="different catalog numbers"):
+        _fetch(_NoClient(), tmp_path)
+
+
 def test_interrupted_save_leaves_no_partial_file(tmp_path, monkeypatch, shenzhou15_tle):
     from groundtrack import track
 
@@ -445,9 +464,11 @@ def test_old_lock_is_reported_and_never_removed(tmp_path):
     hour_ago = time.time() - 3600
     os.utime(lock, (hour_ago, hour_ago))
 
-    with pytest.raises(TLEUnavailableError, match="delete the lock file"):
+    with pytest.raises(TLEUnavailableError, match="delete the lock file") as err:
         _fetch(_NoClient(), tmp_path)
     assert lock.exists()
+    assert "one history request per object" in str(err.value)
+    assert groundtrack.track.SPACETRACK_DOCS_URL in str(err.value)
 
 
 def test_waiting_for_a_live_lock_times_out(tmp_path, monkeypatch):
@@ -458,9 +479,24 @@ def test_waiting_for_a_live_lock_times_out(tmp_path, monkeypatch):
     lock.parent.mkdir(parents=True)
     lock.write_text("pid 1\n", encoding="utf-8")
 
-    with pytest.raises(TLEUnavailableError, match="Waited"):
+    started = time.monotonic()
+    with pytest.raises(TLEUnavailableError, match="Waited") as err:
         _fetch(_NoClient(), tmp_path)
+    assert time.monotonic() - started < 3.0      # gives up near the deadline
     assert lock.exists()
+    assert groundtrack.track.SPACETRACK_DOCS_URL in str(err.value)
+
+
+def test_failed_lock_note_does_not_leave_the_lock_behind(tmp_path, monkeypatch):
+    from groundtrack import track
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(track.os, "write", full)
+
+    with pytest.raises(OSError, match="disk full"):
+        _fetch(FakeSpaceTrack(""), tmp_path)
+    assert not (tmp_path / "tle" / f"norad{NORAD}.lock").exists()
 
 
 # --------------------------------------------------------------------------- #
@@ -514,6 +550,22 @@ def test_lazy_client_logs_in_once_and_forwards_calls(monkeypatch, shenzhou15_tle
 
     assert logins == [{"username": "u", "password": "p"}]
     assert fake.n_requests == 2
+
+
+def test_lazy_client_survives_copy_and_pickle_without_logging_in(monkeypatch):
+    import copy
+    import pickle
+
+    from groundtrack import track
+
+    logins = []
+    monkeypatch.setattr(track, "load_spacetrack_client", lambda **kw: logins.append(kw))
+    client = track._LazySpaceTrackClient(username="u", password="p")
+
+    copy.copy(client)
+    pickle.loads(pickle.dumps(client))
+    assert not hasattr(client, "_private")
+    assert logins == []
 
 
 # --------------------------------------------------------------------------- #
