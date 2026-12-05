@@ -8,6 +8,9 @@ TLE variants are synthesised from the committed Shenzhou-15 TLE (conftest).
 """
 
 import json
+import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -269,6 +272,77 @@ def test_interrupted_save_leaves_no_partial_file(tmp_path, monkeypatch, shenzhou
 
     assert target.read_text(encoding="utf-8") == "original"   # complete old file
     assert _no_temp_files(tmp_path)                            # no partial new one
+
+
+# --------------------------------------------------------------------------- #
+# Per-object lock
+# --------------------------------------------------------------------------- #
+
+def test_two_threads_on_one_uncached_object_send_one_request(tmp_path, shenzhou15_tle):
+    # The delay holds the first request open so the second thread is
+    # guaranteed to arrive while it is in flight.
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle), delay=0.5)
+    results, errors = [], []
+
+    def run():
+        try:
+            results.append(_fetch(fake, tmp_path))
+        except Exception as exc:  # surfaced below rather than lost in the thread
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert fake.n_requests == 1
+    assert len(results) == 2 and results[0] == results[1]
+    assert not (tmp_path / "tle" / f"norad{NORAD}.lock").exists()
+
+
+def test_cache_hit_never_creates_a_lock(tmp_path, monkeypatch, shenzhou15_tle):
+    from groundtrack import track
+
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+
+    def no_lock(*args, **kwargs):
+        raise AssertionError("lock taken on a cache hit")
+    monkeypatch.setattr(track, "_object_lock", no_lock)
+
+    assert _fetch(_NoClient(), tmp_path)[:2] == shenzhou15_tle
+
+
+def test_lock_is_released_after_an_empty_answer(tmp_path):
+    with pytest.raises(TLEUnavailableError):
+        _fetch(FakeSpaceTrack(""), tmp_path)
+    assert not (tmp_path / "tle" / f"norad{NORAD}.lock").exists()
+
+
+def test_old_lock_is_reported_and_never_removed(tmp_path):
+    lock = tmp_path / "tle" / f"norad{NORAD}.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("pid 1\n", encoding="utf-8")
+    hour_ago = time.time() - 3600
+    os.utime(lock, (hour_ago, hour_ago))
+
+    with pytest.raises(TLEUnavailableError, match="delete the lock file"):
+        _fetch(_NoClient(), tmp_path)
+    assert lock.exists()
+
+
+def test_waiting_for_a_live_lock_times_out(tmp_path, monkeypatch):
+    from groundtrack import track
+
+    monkeypatch.setattr(track, "TLE_LOCK_WAIT_SECONDS", 0.3)
+    lock = tmp_path / "tle" / f"norad{NORAD}.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("pid 1\n", encoding="utf-8")
+
+    with pytest.raises(TLEUnavailableError, match="Waited"):
+        _fetch(_NoClient(), tmp_path)
+    assert lock.exists()
 
 
 def test_error_type_is_a_runtime_error_exported_from_the_package():
