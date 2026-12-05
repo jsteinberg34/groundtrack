@@ -16,7 +16,7 @@ from spacetrack import SpaceTrackClient
 
 from .types import TrackPoint
 from .io import get_tle_cache_dir, get_tle_cache_path, write_json
-from .exceptions import TLECacheNotice, TLEUnavailableError  # noqa: F401 (re-exported)
+from .exceptions import TLECacheNotice, TLEUnavailableError
 
 
 # Space-Track's published limits that this module is written around (last
@@ -219,18 +219,14 @@ def _validate_tle(line1: str | None, line2: str | None, norad_id: int) -> str | 
     return None
 
 
-def _supply_hint(norad_id: int, analysis_start_utc: datetime, tle_dir: Path) -> str:
+def _supply_hint(norad_id: int, tle_dir: Path) -> str:
     """The part of every TLE error that tells the user what they can do."""
-    if analysis_start_utc.year < datetime.now(timezone.utc).year:
-        source = f"Space-Track's yearly bulk TLE file for {analysis_start_utc.year}"
-    else:
-        source = (f"space-track.org, by searching NORAD ID {norad_id} (yearly bulk "
-                  f"files only cover completed years)")
-    return (f"To use a TLE you obtained yourself, for example from {source}, save its "
-            f"two lines as {tle_dir / f'norad{norad_id}_manual.tle'}. See {SPACETRACK_DOCS_URL}")
+    return (f"To use a TLE you obtained yourself, for example by looking up NORAD ID "
+            f"{norad_id} on space-track.org, save its two lines as "
+            f"{tle_dir / f'norad{norad_id}_manual.tle'}. See {SPACETRACK_DOCS_URL}")
 
 
-def _read_cached_tles(tle_dir: Path, norad_id: int, analysis_start_utc: datetime):
+def _read_cached_tles(tle_dir: Path, norad_id: int):
     """
     Every cached TLE for one object, whatever window or lookback it was saved
     under, as (path, line1, line2, epoch) sorted by file name.
@@ -248,7 +244,7 @@ def _read_cached_tles(tle_dir: Path, norad_id: int, analysis_start_utc: datetime
                 f"The cached TLE file {path} cannot be used ({problem}). groundtrack will "
                 f"not replace it with a new Space-Track request, because Space-Track allows "
                 f"one history request per object. Fix or remove that file. "
-                + _supply_hint(norad_id, analysis_start_utc, tle_dir)
+                + _supply_hint(norad_id, tle_dir)
             )
         entries.append((path, l1, l2, _tle_epoch_utc(l1)))
     return entries
@@ -273,7 +269,7 @@ def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetim
             return l1, l2, exact_path
         # Damaged: fall through, so the full scan below raises naming it.
 
-    entries = _read_cached_tles(tle_dir, norad_id, analysis_start_utc)
+    entries = _read_cached_tles(tle_dir, norad_id)
 
     usable = [e for e in entries if e[3] <= analysis_start_utc]
     if usable:
@@ -281,7 +277,7 @@ def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetim
         path, l1, l2, _ = next(e for e in usable if e[3] == best)
         return l1, l2, path
 
-    hint = _supply_hint(norad_id, analysis_start_utc, tle_dir)
+    hint = _supply_hint(norad_id, tle_dir)
     if entries:
         epochs = ", ".join(sorted({e[3].strftime("%Y-%m-%dT%H:%M:%SZ") for e in entries}))
         raise TLEUnavailableError(
@@ -292,7 +288,7 @@ def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetim
         )
 
     record_path = _record_path(tle_dir, norad_id)
-    record = _read_record(record_path, norad_id, analysis_start_utc)
+    record = _read_record(record_path, norad_id)
     if record is None:
         return None
 
@@ -318,7 +314,7 @@ def _record_path(tle_dir: Path, norad_id: int) -> Path:
     return tle_dir / f"norad{norad_id}.json"
 
 
-def _read_record(record_path: Path, norad_id: int, analysis_start_utc: datetime):
+def _read_record(record_path: Path, norad_id: int):
     """The object's request record, None if there is none. A damaged record
     raises: without it groundtrack cannot tell whether the request was used."""
     if not record_path.exists():
@@ -335,7 +331,7 @@ def _read_record(record_path: Path, norad_id: int, analysis_start_utc: datetime)
             f"cannot tell whether NORAD {norad_id} was already requested, and Space-Track "
             f"allows one history request per object, so it will not send one. Fix or remove "
             f"that file. "
-            + _supply_hint(norad_id, analysis_start_utc, record_path.parent)
+            + _supply_hint(norad_id, record_path.parent)
         ) from exc
     return record
 
@@ -443,7 +439,7 @@ def _request_and_cache_tle(st, norad_id: int, analysis_start_utc: datetime,
                 f"Space-Track answered the history request for NORAD {norad_id} ({start} to "
                 f"{end}) with no usable TLE ({problem}). This is recorded in {record_path}, and "
                 f"groundtrack will not ask again, because Space-Track allows one history request "
-                f"per object. " + _supply_hint(norad_id, analysis_start_utc, tle_dir)
+                f"per object. " + _supply_hint(norad_id, tle_dir)
             )
 
         # TLE first, record second: if the process stops in between, the TLE

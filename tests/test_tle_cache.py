@@ -628,22 +628,13 @@ def test_every_refusal_explains_the_limit_and_the_alternative(tmp_path, shenzhou
     assert groundtrack.track.SPACETRACK_DOCS_URL in message
 
 
-@pytest.mark.parametrize("start_year, expected", [
-    (2025, "yearly bulk TLE file for 2025"),
-    (2026, "space-track.org, by searching NORAD ID 56873"),
-])
-def test_hint_names_the_source_for_the_events_year(tmp_path, monkeypatch, start_year, expected):
-    # A fixed clock, so the test does not change meaning at New Year.
+def test_hint_points_to_the_space_track_website(tmp_path):
+    # One answer for every year: a single TLE can be looked up on the website.
     from groundtrack import track
 
-    class FixedClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, 6, 1, tzinfo=timezone.utc)
-    monkeypatch.setattr(track, "datetime", FixedClock)
-
-    start = datetime(start_year, 3, 1, tzinfo=timezone.utc)
-    assert expected in track._supply_hint(NORAD, start, tmp_path)
+    hint = track._supply_hint(NORAD, tmp_path)
+    assert "looking up NORAD ID 56873 on space-track.org" in hint
+    assert "bulk" not in hint
 
 
 def test_readme_and_docs_index_link_the_limits_page():

@@ -74,8 +74,8 @@ Supplying a TLE yourself
 
 Save the TLE's two lines in a text file named ``norad{N}_<anything>.tle`` in ``<cache_dir>/tle/``, for example ``norad56873_manual.tle``. groundtrack then uses it under the rules above without contacting Space-Track. Where to get one:
 
-- **Events in the current year:** look the object up by NORAD ID on `space-track.org <https://www.space-track.org>`_.
-- **Events in earlier years:** Space-Track's yearly bulk TLE files (zip files by year on the cloud storage site linked from its documentation, which Space-Track recommends "for queries of many objects or large date ranges"). Each covers every object for one year and lists them mixed together, so filter it for your object's catalog number. For objects above 99999 the catalog field uses the Alpha-5 form (``A0058`` is 100058). As observed by the groundtrack authors: the 2025 file was 1.1 GB zipped with about 20 million TLEs, and was dated early January 2026, so a year's file may not be available in the first days of the next year.
+- **One or a few events, any year:** look the object up by NORAD ID on `space-track.org <https://www.space-track.org>`_ and copy its TLE from before the event.
+- **Many events at once:** Space-Track's yearly bulk TLE files (zip files by year on the cloud storage site linked from its documentation, which Space-Track recommends "for queries of many objects or large date ranges"). Each covers every object for one year and lists them mixed together, so filter it for your objects' catalog numbers. For objects above 99999 the catalog field uses the Alpha-5 form (``A0058`` is 100058). As observed by the groundtrack authors: the 2025 file was 1.1 GB zipped with about 20 million TLEs, and was dated early January 2026, so a year's file may not be available in the first days of the next year.
 
 Space-Track states its retrieval limits for automated scripts. If you are unsure whether a manual lookup or download fits within them, Space-Track invites users to contact them: "If you Contact Us and tell us what you are trying to accomplish, we can help you customize your queries to meet your needs."
 
