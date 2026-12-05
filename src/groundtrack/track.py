@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import os
 import tempfile
 import time
@@ -97,6 +98,38 @@ class _LazySpaceTrackClient:
                 username=self._username, password=self._password
             )
         return getattr(self._client, name)
+
+
+def _normalize_norad_id(norad_id) -> int:
+    """
+    The NORAD catalog number as a plain positive int.
+
+    Every cache file name, record and lock is built from this value, so the
+    same object must always produce the same one: 56873, 56873.0 (pandas turns
+    an ID column with gaps into floats), numpy integers and "56873" are all
+    the same object. Without this, each spelling would get its own cache
+    entry and its own Space-Track request.
+    """
+    if isinstance(norad_id, bool):
+        raise TypeError(f"NORAD ID must be an integer, got {norad_id!r}")
+    if isinstance(norad_id, str):
+        text = norad_id.strip()
+        if not (text.isascii() and text.isdigit()):
+            raise ValueError(f"NORAD ID must be a positive integer, got {norad_id!r}")
+        value = int(text)
+    else:
+        try:
+            value = operator.index(norad_id)
+        except TypeError:
+            number = float(norad_id)
+            if not number.is_integer():
+                raise ValueError(
+                    f"NORAD ID must be a whole number, got {norad_id!r}"
+                ) from None
+            value = int(number)
+    if value <= 0:
+        raise ValueError(f"NORAD ID must be a positive integer, got {norad_id!r}")
+    return value
 
 
 def _cache_key(norad_id: int, analysis_start_utc: datetime, lookback_days: int) -> str:
@@ -478,6 +511,7 @@ def fetch_tle_best_before_cached(
         - we must not repeat Space-Track history requests
         - we want this logic to be reusable in the library
     """
+    norad_id = _normalize_norad_id(norad_id)
     if analysis_start_utc.tzinfo is None:
         analysis_start_utc = analysis_start_utc.replace(tzinfo=timezone.utc)
     else:
@@ -661,6 +695,8 @@ def build_track_from_norad(
     This is the real replacement for the notebook front half. It gives the
     library a clean way to start from a NORAD ID and analysis window.
     """
+    norad_id = _normalize_norad_id(norad_id)
+
     # Logs in only if the TLE has to be requested; cached runs need no credentials.
     st = _LazySpaceTrackClient(username=username, password=password)
 

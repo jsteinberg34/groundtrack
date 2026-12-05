@@ -126,6 +126,28 @@ def test_alpha5_catalog_numbers_are_read(tmp_path, shenzhou15_tle):
     assert (l1, l2) == tle
 
 
+def test_every_spelling_of_one_norad_id_shares_one_request(tmp_path, shenzhou15_tle):
+    # 56873.0 is what pandas makes of an ID column with gaps. Each spelling
+    # once produced its own cache files and its own Space-Track request.
+    import numpy as np
+
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+    for norad in (56873, 56873.0, "56873", " 0056873 ", np.int64(56873), np.float64(56873)):
+        fetch_tle_best_before_cached(fake, norad, T0, tmp_path, lookback_days=7)
+
+    assert fake.n_requests == 1
+    assert fake.calls[0]["norad_cat_id"] == 56873
+    assert sorted(p.name for p in (tmp_path / "tle").iterdir()) == [
+        "norad56873.json", "norad56873_t020240402T084000Z_lb7d.tle",
+    ]
+
+
+@pytest.mark.parametrize("bad", [56873.5, float("nan"), True, 0, -5, "A0058", "56873x"])
+def test_invalid_norad_ids_are_rejected_before_any_request(tmp_path, bad):
+    with pytest.raises((TypeError, ValueError)):
+        fetch_tle_best_before_cached(_NoClient(), bad, T0, tmp_path, lookback_days=7)
+
+
 # --------------------------------------------------------------------------- #
 # Refusals: never a second request
 # --------------------------------------------------------------------------- #
