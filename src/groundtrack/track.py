@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import operator
 import os
+import re
 import tempfile
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -498,11 +499,27 @@ def fetch_tle_best_before_cached(
         - we want this logic to be reusable in the library
     """
     norad_id = _normalize_norad_id(norad_id)
-    if analysis_start_utc.tzinfo is None:
-        analysis_start_utc = analysis_start_utc.replace(tzinfo=timezone.utc)
-    else:
-        analysis_start_utc = analysis_start_utc.astimezone(timezone.utc)
+    analysis_start_utc = _as_utc(analysis_start_utc)
+    tle_dir = _open_tle_cache(base_cache_dir)
+    line1, line2, cache_path, _, _ = _cached_or_requested_tle(
+        st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir
+    )
+    return line1, line2, cache_path
 
+
+def _as_utc(dt: datetime) -> datetime:
+    """A timezone-aware UTC datetime; a naive one is taken to be UTC already."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _open_tle_cache(base_cache_dir: str | Path) -> Path:
+    """
+    The TLE cache folder, created if needed. Creating it emits TLECacheNotice,
+    pointed at the code that called the public groundtrack function (this is
+    always called directly from one).
+    """
     is_new_cache = not (Path(base_cache_dir) / "tle").is_dir()
     tle_dir = get_tle_cache_dir(base_cache_dir)
     if is_new_cache:
@@ -515,8 +532,30 @@ def fetch_tle_best_before_cached(
                 f"cache_dir for every run and environment, and do not delete it, or the "
                 f"same objects can be requested again. See {SPACETRACK_DOCS_URL}"
             ),
-            stacklevel=2,
+            stacklevel=3,
         )
+    return tle_dir
+
+
+def _tle_origin(path: Path, norad_id: int) -> str:
+    """Where a cached TLE file came from, from its name: a Space-Track request
+    (``norad{N}_t0..._lb{D}d.tle``), the caller via ``tle=`` (``norad{N}_user_...``),
+    or anything else placed in the cache by hand."""
+    name = Path(path).name
+    if re.fullmatch(rf"norad{norad_id}_t0\d{{8}}T\d{{6}}Z_lb\d+d\.tle", name):
+        return "space-track"
+    if name.startswith(f"norad{norad_id}_user_"):
+        return "user"
+    return "manual"
+
+
+def _cached_or_requested_tle(st, norad_id: int, analysis_start_utc: datetime,
+                             base_cache_dir: str | Path, lookback_days: int, tle_dir: Path):
+    """
+    The TLE for one object and window, as
+    ``(line1, line2, cache_path, origin, from_cache)``: from the cache if the
+    object has anything there, otherwise from the object's one Space-Track request.
+    """
     cache_path = get_tle_cache_path(
         base_cache_dir,
         _cache_key(norad_id, analysis_start_utc, lookback_days),
@@ -525,14 +564,16 @@ def fetch_tle_best_before_cached(
     # 1) Cache hit for this object, from any earlier request
     cached = _lookup_cached_tle(tle_dir, norad_id, analysis_start_utc, cache_path)
     if cached is not None:
-        return cached
+        line1, line2, path = cached
+        return line1, line2, path, _tle_origin(path, norad_id), True
 
     # 2) Nothing cached: the object's one history request, cached and recorded.
     # Not safe for two runs on the same object at once; groundtrack is meant to
     # run one job at a time per machine (see the Space-Track docs page).
-    return _request_and_cache_tle(
+    line1, line2, path = _request_and_cache_tle(
         st, norad_id, analysis_start_utc, lookback_days, tle_dir, cache_path
     )
+    return line1, line2, path, "space-track", False
 
 
 def build_satellite_from_tle(
@@ -668,27 +709,34 @@ def build_track_from_norad(
             "cache_path": ...,
             "satellite_name": ...,
             "tle_epoch_utc": ...,
+            "tle_origin": ...,      # "space-track", "user" or "manual"
+            "tle_from_cache": ...,  # True if read from the cache in this call
+            "tle_age_hours": ...,   # analysis start minus TLE epoch; negative if after
             "df": ...,
             "track_points": ...
         }
+
+    A naive ``analysis_start_utc`` or ``analysis_end_utc`` is taken to be UTC.
 
     Why this exists:
     ----------------
     This is the real replacement for the notebook front half. It gives the
     library a clean way to start from a NORAD ID and analysis window.
     """
+    from . import __version__
+
     norad_id = _normalize_norad_id(norad_id)
+    analysis_start_utc = _as_utc(analysis_start_utc)
+    analysis_end_utc = _as_utc(analysis_end_utc)
 
     # Logs in only if the TLE has to be requested; cached runs need no credentials.
     st = _LazySpaceTrackClient(username=username, password=password)
 
-    line1, line2, cache_path = fetch_tle_best_before_cached(
-        st=st,
-        norad_id=norad_id,
-        analysis_start_utc=analysis_start_utc,
-        base_cache_dir=base_cache_dir,
-        lookback_days=lookback_days,
+    tle_dir = _open_tle_cache(base_cache_dir)
+    line1, line2, cache_path, tle_origin, tle_from_cache = _cached_or_requested_tle(
+        st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir
     )
+    tle_age_hours = (analysis_start_utc - _tle_epoch_utc(line1)).total_seconds() / 3600.0
 
     sat, ts = build_satellite_from_tle(
         line1=line1,
@@ -713,6 +761,9 @@ def build_track_from_norad(
         "cache_path": str(cache_path),
         "satellite_name": sat.name,
         "tle_epoch_utc": sat.epoch.utc_iso(),
+        "tle_origin": tle_origin,
+        "tle_from_cache": tle_from_cache,
+        "tle_age_hours": tle_age_hours,
         "df": df,
         "track_points": track_points,
     }
@@ -721,15 +772,19 @@ def build_track_from_norad(
     if save_metadata_dir is not None:
         metadata = {
             "norad_id": norad_id,
-            "analysis_start_utc": analysis_start_utc.astimezone(timezone.utc).isoformat(),
-            "analysis_end_utc": analysis_end_utc.astimezone(timezone.utc).isoformat(),
+            "analysis_start_utc": analysis_start_utc.isoformat(),
+            "analysis_end_utc": analysis_end_utc.isoformat(),
             "lookback_days": lookback_days,
             "step_seconds": step_seconds,
             "cache_path": str(cache_path),
             "tle_epoch_utc": sat.epoch.utc_iso(),
+            "tle_origin": tle_origin,
+            "tle_from_cache": tle_from_cache,
+            "tle_age_hours": tle_age_hours,
             "line1": line1,
             "line2": line2,
             "n_track_points": len(track_points),
+            "groundtrack_version": __version__,
         }
 
         write_json(Path(save_metadata_dir) / "track_metadata.json", metadata)
