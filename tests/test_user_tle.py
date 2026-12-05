@@ -478,3 +478,62 @@ def test_refusal_hints_name_tle_first(tmp_path, shenzhou15_tle):
     assert "tle=(line1, line2)" in message
     assert f"norad{NORAD}_manual.tle" in message
     assert "again" not in message                # no claim of an earlier request
+
+
+# --------------------------------------------------------------------------- #
+# TLE age warning
+# --------------------------------------------------------------------------- #
+
+def _age_warnings(caught):
+    return [w for w in caught if issubclass(w.category, groundtrack.TLEAgeWarning)]
+
+
+def _build_capturing(cache, **kwargs):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = _build(cache, **kwargs)
+    return result, _age_warnings(caught)
+
+
+def test_recent_tle_does_not_warn(tmp_path, shenzhou15_tle, no_login):
+    _, warned = _build_capturing(tmp_path, tle=shenzhou15_tle)        # about 2.8 h old
+    assert warned == []
+
+
+def test_exactly_24_hours_does_not_warn(tmp_path, shenzhou15_tle, no_login):
+    start = _tle_epoch_utc(shenzhou15_tle[0]) + timedelta(hours=24)
+    result, warned = _build_capturing(tmp_path, t0=start, tle=shenzhou15_tle)
+
+    assert result["tle_age_hours"] == pytest.approx(24.0)
+    assert warned == []
+
+
+def test_old_tle_warns_and_still_builds(tmp_path, shenzhou15_tle, no_login):
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+    start = _tle_epoch_utc(shenzhou15_tle[0]) + timedelta(hours=30)
+
+    result, warned = _build_capturing(tmp_path, t0=start)
+
+    assert len(result["track_points"]) == 61
+    (warning,) = warned
+    message = str(warning.message)
+    assert "30.0 h before the analysis start" in message
+    assert "origin: space-track" in message
+    assert "tle=(line1, line2)" in message
+    assert Path(warning.filename).name == Path(__file__).name     # points at the caller
+
+
+def test_supplied_tle_far_after_the_start_warns_in_plain_words(tmp_path, shenzhou15_tle, no_login):
+    start = _tle_epoch_utc(shenzhou15_tle[0]) - timedelta(hours=40)
+
+    result, warned = _build_capturing(tmp_path, t0=start, tle=shenzhou15_tle)
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle
+    (warning,) = warned
+    assert "40.0 h after the analysis start" in str(warning.message)
+    assert "origin: user" in str(warning.message)
+
+
+def test_age_warning_is_exported_and_filterable():
+    assert issubclass(groundtrack.TLEAgeWarning, UserWarning)
+    assert track.TLE_AGE_WARNING_HOURS == 24

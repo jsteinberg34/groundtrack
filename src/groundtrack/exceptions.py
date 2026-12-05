@@ -24,3 +24,13 @@ class TLECacheNotice(UserWarning):
     Space-Track history request. Filter it with the ``warnings`` module if the
     new folder is intended.
     """
+
+
+class TLEAgeWarning(UserWarning):
+    """
+    Emitted when the TLE used for a track has an epoch more than
+    ``groundtrack.track.TLE_AGE_WARNING_HOURS`` (24) hours from the analysis
+    start, before or after. A TLE that far from the window can move the
+    ground track by tens to hundreds of km and its timing by minutes. Filter it
+    with the ``warnings`` module if the TLE is intended.
+    """
