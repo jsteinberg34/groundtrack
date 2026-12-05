@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import time
+import warnings
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +39,15 @@ class TLEUnavailableError(RuntimeError):
 
     Subclasses RuntimeError, which earlier versions raised when Space-Track
     returned no TLE, so existing ``except RuntimeError`` handlers still work.
+    """
+
+
+class TLECacheNotice(UserWarning):
+    """
+    Emitted once when groundtrack creates a new TLE cache folder, as a reminder
+    that the folder is the record of which objects have used their one
+    Space-Track history request. Filter it with the ``warnings`` module if the
+    new folder is intended.
     """
 
 
@@ -473,7 +483,20 @@ def fetch_tle_best_before_cached(
     else:
         analysis_start_utc = analysis_start_utc.astimezone(timezone.utc)
 
+    is_new_cache = not (Path(base_cache_dir) / "tle").is_dir()
     tle_dir = get_tle_cache_dir(base_cache_dir)
+    if is_new_cache:
+        # A new folder knows nothing about earlier requests, so a typo or a
+        # fresh path is the easiest way to repeat one. Say so when it happens.
+        warnings.warn(
+            TLECacheNotice(
+                f"Created a new TLE cache at {tle_dir}. groundtrack records there which "
+                f"objects have used their one Space-Track history request. Reuse this "
+                f"cache_dir for every run and environment, and do not delete it, or the "
+                f"same objects can be requested again. See {SPACETRACK_DOCS_URL}"
+            ),
+            stacklevel=2,
+        )
     cache_path = get_tle_cache_path(
         base_cache_dir,
         _cache_key(norad_id, analysis_start_utc, lookback_days),

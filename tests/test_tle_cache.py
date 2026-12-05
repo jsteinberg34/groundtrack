@@ -11,12 +11,13 @@ import json
 import os
 import threading
 import time
+import warnings
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import groundtrack
-from groundtrack.track import TLEUnavailableError, fetch_tle_best_before_cached
+from groundtrack.track import TLECacheNotice, TLEUnavailableError, fetch_tle_best_before_cached
 
 from conftest import FakeSpaceTrack, make_tle_variant, write_legacy_cache_file
 
@@ -398,6 +399,49 @@ def test_lazy_client_logs_in_once_and_forwards_calls(monkeypatch, shenzhou15_tle
     assert fake.n_requests == 2
 
 
-def test_error_type_is_a_runtime_error_exported_from_the_package():
+# --------------------------------------------------------------------------- #
+# New-folder notice
+# --------------------------------------------------------------------------- #
+
+def _notices(caught):
+    return [w for w in caught if issubclass(w.category, TLECacheNotice)]
+
+
+def test_new_cache_folder_warns_once(tmp_path, shenzhou15_tle):
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+    cache = tmp_path / "fresh_cache"
+
+    with pytest.warns(TLECacheNotice, match="Reuse this cache_dir") as first:
+        _fetch(fake, cache)
+    assert len(_notices(first)) == 1
+    assert str(cache / "tle") in str(_notices(first)[0].message)
+
+    with warnings.catch_warnings(record=True) as second:
+        warnings.simplefilter("always")
+        _fetch(fake, cache, t0=T0 + timedelta(hours=1))
+    assert _notices(second) == []
+
+
+def test_existing_cache_folder_never_warns(tmp_path, shenzhou15_tle):
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _fetch(_NoClient(), tmp_path)
+    assert _notices(caught) == []
+
+
+def test_generic_cache_dir_helper_stays_silent(tmp_path):
+    from groundtrack.io import get_tle_cache_dir
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        get_tle_cache_dir(tmp_path / "other")
+    assert _notices(caught) == []
+
+
+def test_error_and_notice_types_are_exported_from_the_package():
     assert issubclass(TLEUnavailableError, RuntimeError)
     assert groundtrack.TLEUnavailableError is TLEUnavailableError
+    assert issubclass(TLECacheNotice, UserWarning)
+    assert groundtrack.TLECacheNotice is TLECacheNotice

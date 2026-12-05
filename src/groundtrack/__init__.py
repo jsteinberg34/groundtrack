@@ -20,7 +20,7 @@ from .tiling import (
 )
 from .processing import process_boxes, process_box, process_stream
 from .pipeline import run_pipeline
-from .track import TLEUnavailableError
+from .track import TLECacheNotice, TLEUnavailableError
 
 from .plotting import (
     plot_track_and_boxes,
