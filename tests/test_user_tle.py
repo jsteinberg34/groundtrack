@@ -22,7 +22,7 @@ from groundtrack.track import (
     fetch_tle_best_before_cached,
 )
 
-from conftest import FakeSpaceTrack, make_tle_variant, write_legacy_cache_file
+from conftest import FakeSpaceTrack, make_tle_variant, tle_checksum, write_legacy_cache_file
 
 # Fresh cache folders correctly emit TLECacheNotice; keep it out of the run
 # summary. Tests about the notice capture it explicitly.
@@ -271,3 +271,210 @@ def test_metadata_records_the_selection(tmp_path, shenzhou15_tle, no_login):
 
     meta = json.loads((tmp_path / "run" / "track_metadata.json").read_text(encoding="utf-8"))
     assert meta["tle_selection"] == "nearest"
+
+
+# --------------------------------------------------------------------------- #
+# Supplied TLEs (tle=)
+# --------------------------------------------------------------------------- #
+
+USER_FILE = "norad56873_user_20240402T055034Z.tle"     # the fixture TLE's epoch
+
+
+def _with_checksum(line):
+    return line[:68] + str(tle_checksum(line))
+
+
+def _counting_client(monkeypatch, tle_text):
+    """Patch the login to hand out a request-counting fake client."""
+    fake = FakeSpaceTrack(tle_text)
+    monkeypatch.setattr(track, "load_spacetrack_client", lambda **kw: fake)
+    return fake
+
+
+def _snapshot(folder):
+    return {p.relative_to(folder): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("as_type", [tuple, list])
+def test_supplied_pair_is_used_exactly_without_login(tmp_path, shenzhou15_tle, no_login, as_type):
+    result = _build(tmp_path, tle=as_type(shenzhou15_tle))
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle
+    assert result["tle_origin"] == "user" and result["tle_from_cache"] is False
+    assert Path(result["cache_path"]).name == USER_FILE
+    assert not (tmp_path / "tle" / f"norad{NORAD}.json").exists()
+
+
+def test_supplied_file_with_a_name_line_is_read(tmp_path, shenzhou15_tle, no_login):
+    source = tmp_path / "from_the_website.txt"
+    source.write_text("SZ-15 MODULE\n\n" + "\n".join(shenzhou15_tle) + "\n", encoding="utf-8")
+
+    result = _build(tmp_path / "cache", tle=source)
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle
+
+
+def _bad_inputs(tmp_path, tle):
+    l1, l2 = tle
+    empty = tmp_path / "empty.tle"
+    empty.write_text("", encoding="utf-8")
+    two = tmp_path / "two.tle"
+    other = make_tle_variant(*tle, epoch=T0 - timedelta(hours=8))
+    two.write_text("\n".join([*tle, *other]) + "\n", encoding="utf-8")
+    return {
+        "bad checksum": make_tle_variant(*tle, bad_checksum=True),
+        "another object": make_tle_variant(*tle, catalog="56874"),
+        "one string": l1 + "\n" + l2,
+        "line 1 as a path": l1,
+        "three items": ("SZ-15", l1, l2),
+        "lines swapped": (l2, l1),
+        "empty file": empty,
+        "two TLEs for N": two,
+        "a number": 56873,
+    }
+
+
+@pytest.mark.parametrize("case", [
+    "bad checksum", "another object", "one string", "line 1 as a path", "three items",
+    "lines swapped", "empty file", "two TLEs for N", "a number",
+])
+def test_invalid_supplied_tle_is_rejected_before_anything_is_written(tmp_path, shenzhou15_tle, no_login, case):
+    cache = tmp_path / "cache"
+    bad = _bad_inputs(tmp_path, shenzhou15_tle)[case]
+
+    with pytest.raises((ValueError, TypeError)):
+        _build(cache, tle=bad)
+    assert not cache.exists()
+
+
+def test_missing_supplied_file_raises_file_not_found(tmp_path, no_login):
+    cache = tmp_path / "cache"
+    with pytest.raises(FileNotFoundError):
+        _build(cache, tle=tmp_path / "no_such.tle")
+    assert not cache.exists()
+
+
+def test_saved_tle_is_reused_later_without_a_request(tmp_path, monkeypatch, shenzhou15_tle):
+    fake = _counting_client(monkeypatch, "\n".join(shenzhou15_tle))
+    _build(tmp_path, tle=shenzhou15_tle)
+
+    later = _build(tmp_path, t0=T0 + timedelta(hours=1))
+
+    assert (later["line1"], later["line2"]) == shenzhou15_tle
+    assert later["tle_origin"] == "user" and later["tle_from_cache"] is True
+    assert fake.n_requests == 0
+
+
+def test_same_tle_twice_keeps_one_copy(tmp_path, shenzhou15_tle, no_login):
+    _build(tmp_path, tle=shenzhou15_tle)
+    _build(tmp_path, tle=shenzhou15_tle)
+
+    assert sorted(p.name for p in (tmp_path / "tle").iterdir()) == [USER_FILE]
+
+
+def test_same_orbit_from_another_source_reuses_the_file(tmp_path, shenzhou15_tle, no_login):
+    # The same TLE as served by another Space-Track source: only the
+    # element-set number and checksum differ.
+    l1, l2 = shenzhou15_tle
+    other_source = (_with_checksum(l1[:64] + " 239" + l1[68:]), l2)
+    assert other_source[0] != l1
+
+    _build(tmp_path, tle=shenzhou15_tle)
+    before = _snapshot(tmp_path)
+    result = _build(tmp_path, tle=other_source)
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle    # the file's copy
+    assert _snapshot(tmp_path) == before
+
+
+def test_different_orbit_with_the_same_epoch_is_refused(tmp_path, shenzhou15_tle, no_login):
+    l1, l2 = shenzhou15_tle
+    assert l2[8:16] == " 41.4656"                                    # inclination field
+    different = (l1, _with_checksum(l2[:8] + " 41.4657" + l2[16:]))
+    _build(tmp_path, tle=shenzhou15_tle)
+    before = _snapshot(tmp_path)
+
+    with pytest.raises(ValueError, match="delete it"):
+        _build(tmp_path, tle=different)
+    assert _snapshot(tmp_path) == before
+
+
+def test_supplying_never_touches_the_request_record(tmp_path, shenzhou15_tle, no_login):
+    with pytest.raises(groundtrack.TLEUnavailableError):
+        fetch_tle_best_before_cached(FakeSpaceTrack(""), NORAD, T0, tmp_path, lookback_days=7)
+    record = tmp_path / "tle" / f"norad{NORAD}.json"
+    before = record.read_bytes()
+
+    result = _build(tmp_path, tle=shenzhou15_tle)
+
+    assert record.read_bytes() == before
+    assert result["tle_origin"] == "user"
+
+
+def test_supplied_tle_works_despite_damaged_cache_files(tmp_path, shenzhou15_tle, no_login):
+    tle_dir = tmp_path / "tle"
+    tle_dir.mkdir()
+    (tle_dir / f"norad{NORAD}_broken.tle").write_text("garbage", encoding="utf-8")
+    (tle_dir / f"norad{NORAD}.json").write_text("{not json", encoding="utf-8")
+
+    result = _build(tmp_path, tle=shenzhou15_tle)
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle
+    assert (tle_dir / f"norad{NORAD}_broken.tle").read_text(encoding="utf-8") == "garbage"
+
+
+def test_supplied_tle_wins_over_the_cache(tmp_path, shenzhou15_tle, no_login):
+    cached = make_tle_variant(*shenzhou15_tle, epoch=T0 - timedelta(minutes=5))
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *cached)
+
+    result = _build(tmp_path, tle=shenzhou15_tle)
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle
+
+
+def test_deleting_the_saved_file_undoes_it(tmp_path, monkeypatch, shenzhou15_tle):
+    fake = _counting_client(monkeypatch, "\n".join(shenzhou15_tle))
+    saved = Path(_build(tmp_path, tle=shenzhou15_tle)["cache_path"])
+
+    saved.unlink()
+    result = _build(tmp_path)
+
+    assert fake.n_requests == 1                 # a fresh object again: one request
+    assert result["tle_origin"] == "space-track"
+
+
+def test_save_tle_false_writes_nothing(tmp_path, monkeypatch, shenzhou15_tle):
+    cache = tmp_path / "cache"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = _build(cache, tle=shenzhou15_tle, save_tle=False)
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle
+    assert result["cache_path"] is None
+    assert not cache.exists()
+    assert not [w for w in caught if issubclass(w.category, TLECacheNotice)]
+
+    fake = _counting_client(monkeypatch, "\n".join(shenzhou15_tle))
+    _build(cache)                                # as if tle= had never been passed
+    assert fake.n_requests == 1
+
+
+def test_saving_into_a_new_folder_emits_the_notice(tmp_path, shenzhou15_tle, no_login):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _build(tmp_path / "fresh", tle=shenzhou15_tle)
+
+    (notice,) = [w for w in caught if issubclass(w.category, TLECacheNotice)]
+    assert Path(notice.filename).name == Path(__file__).name
+
+
+def test_refusal_hints_name_tle_first(tmp_path, shenzhou15_tle):
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+
+    with pytest.raises(groundtrack.TLEUnavailableError) as err:
+        _fetch(tmp_path, "before", t0=_tle_epoch_utc(shenzhou15_tle[0]) - timedelta(days=1))
+
+    message = str(err.value)
+    assert "tle=(line1, line2)" in message
+    assert f"norad{NORAD}_manual.tle" in message
+    assert "again" not in message                # no claim of an earlier request

@@ -89,6 +89,8 @@ def run_pipeline(
     verbose: bool = True,
     # --- TLE (appended so positional calls keep working) ---
     tle_selection: str = "before",
+    tle=None,
+    save_tle: bool = True,
 ) -> dict:
     """
     Full end-to-end pipeline: NORAD ID -> waveforms on disk.
@@ -122,6 +124,15 @@ def run_pipeline(
         tle_selection:  "before" (default) uses the newest cached TLE at or
                         before ``start``; "nearest" uses the cached TLE whose
                         epoch is closest to ``start``, even if after it.
+        tle:            Supply the TLE yourself: (line1, line2) or a path to a
+                        file holding one TLE for the object. Used exactly; the
+                        cache and Space-Track are not consulted, and
+                        tle_selection and lookback_days are ignored. Saved to
+                        the cache unless save_tle=False, after which groundtrack
+                        will not request this object (delete
+                        <cache_dir>/tle/norad{N}_user_*.tle to undo).
+        save_tle:       False to use ``tle`` without writing anything to the
+                        cache, for systems that keep their own TLE store.
         output_dir:     Base directory for all output. A subdirectory
                         named event_name will be created here.
         event_name:     Name for this run, used as the output folder name.
@@ -171,6 +182,8 @@ def run_pipeline(
         username=username,
         password=password,
         tle_selection=tle_selection,
+        tle=tle,
+        save_tle=save_tle,
     )
 
     track_points = track_result["track_points"]
