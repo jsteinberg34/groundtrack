@@ -537,3 +537,23 @@ def test_supplied_tle_far_after_the_start_warns_in_plain_words(tmp_path, shenzho
 def test_age_warning_is_exported_and_filterable():
     assert issubclass(groundtrack.TLEAgeWarning, UserWarning)
     assert track.TLE_AGE_WARNING_HOURS == 24
+
+
+def test_pair_of_non_strings_is_a_type_error(tmp_path, no_login):
+    with pytest.raises(TypeError, match="two strings"):
+        _build(tmp_path / "cache", tle=(1, 2))
+    assert not (tmp_path / "cache").exists()
+
+
+def test_file_ignores_unreadable_pairs_and_other_objects(tmp_path, shenzhou15_tle, no_login):
+    other = make_tle_variant(*shenzhou15_tle, catalog="25544")
+    source = tmp_path / "mixed.tle"
+    source.write_text("\n".join([
+        "1 ????? not a real line", "2 ????? not a real line",    # unreadable catalog number
+        *other,                                                    # another object
+        *shenzhou15_tle,
+    ]) + "\n", encoding="utf-8")
+
+    result = _build(tmp_path / "cache", tle=source)
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle
