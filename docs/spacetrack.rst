@@ -13,8 +13,6 @@ From Space-Track's `API documentation <https://www.space-track.org/documentation
 - **Current TLEs (the** ``GP`` **class): once per hour.** groundtrack does not use this class.
 - **Consequences:** "your account may be suspended", and "Repeat offenders may have their account suspended permanently."
 
-Separately, and not part of the published limits: logging in many times in a short period can lock an account out for a while. This happened during groundtrack's own development.
-
 What groundtrack sends
 ----------------------
 

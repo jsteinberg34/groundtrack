@@ -27,8 +27,6 @@ from .exceptions import TLECacheNotice, TLEUnavailableError  # noqa: F401 (re-ex
 #     do not download it again."
 #   - under 30 requests per minute and 300 per hour; accounts that exceed the
 #     limits may be suspended, repeat offenders permanently.
-# Separately, from experience rather than the published limits: many logins
-# in a short period can lock an account out for a while.
 # The TLE cache below is how groundtrack keeps to the first rule. The same
 # limits are explained for users in docs/spacetrack.rst; update both together.
 SPACETRACK_DOCS_URL = "https://groundtrack.readthedocs.io/en/latest/spacetrack.html"
@@ -64,8 +62,7 @@ class _LazySpaceTrackClient:
     """
     Stands in for a SpaceTrackClient and creates the real one (a login) only
     when a request is actually sent. A run served from the TLE cache then needs
-    no credentials and never logs in. (Many logins in a short period can lock
-    an account out; this is from experience, not Space-Track's published limits.)
+    no credentials and never logs in.
     """
 
     def __init__(self, username: str | None, password: str | None):
