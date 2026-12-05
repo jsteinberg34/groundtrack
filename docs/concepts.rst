@@ -15,7 +15,7 @@ The Ground Track and Corridor
 
 The starting point is the object's orbital trajectory. Given a NORAD catalog ID and a time window, groundtrack fetches the Two-Line Element set (TLE) from Space-Track, or uses one you supply with ``tle=``, and propagates the orbit using SGP4 via the Skyfield library. This gives you a series of ``TrackPoint`` objects. Each one is just a timestamp paired with a latitude, longitude, and altitude.
 
-The key physical insight is that sonic booms from re-entry travel roughly perpendicular to the ground track. A station has to be within some cross-track distance — the *corridor* — to have any realistic chance of detecting the signal. groundtrack uses 100 km by default, which is consistent with the methodology in Fernando & Charalambous (2026).
+The key physical insight is that sonic booms from re-entry travel roughly perpendicular to the ground track. A station has to be within some cross-track distance, the *corridor*, to have any realistic chance of detecting the signal. groundtrack uses 200 km by default (``corridor_km``).
 
 Spatial Tiling
 --------------

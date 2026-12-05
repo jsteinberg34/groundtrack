@@ -38,9 +38,9 @@ Each run writes ``track_metadata.json`` to ``<output_dir>/<event_name>/`` with t
 
 - ``chunk_km`` (default: 300.0) — along-track length of each download box in km
 - ``overlap_km`` (default: 50.0) — overlap between adjacent boxes in km
-- ``corridor_km`` (default: 100.0) — cross-track distance threshold for station filtering in km
+- ``corridor_km`` (default: 200.0): cross-track distance threshold for station filtering in km
 - ``pre_pad_minutes`` (default: 2.0) — time padding before the first track point in each box
-- ``post_pad_minutes`` (default: 13.0) — time padding after the last track point in each box
+- ``post_pad_minutes`` (default: ``None``): time padding after the last track point in each box. ``None`` derives it from ``corridor_km`` and ``celerity_km_s`` (12.94 min at the default 200 km corridor; see the README)
 
 **Download**
 
