@@ -212,6 +212,101 @@ def test_cache_miss_sends_one_request_and_records_it(tmp_path, shenzhou15_tle):
     assert _no_temp_files(tmp_path)
 
 
+def test_request_asks_for_newest_tles_before_the_window_start(tmp_path, shenzhou15_tle):
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+
+    _fetch(fake, tmp_path)
+
+    assert fake.calls == [{
+        "norad_cat_id": NORAD,
+        "epoch": "2024-03-26T08:40:00Z--2024-04-02T08:40:00Z",
+        "orderby": "epoch desc",     # newest first: the first pair is the one kept
+        "limit": 10,
+        "format": "tle",
+    }]
+
+
+@pytest.mark.parametrize("variant", [{"catalog": "56874"}, {"bad_checksum": True}])
+def test_unusable_answer_is_recorded_not_cached_and_never_retried(tmp_path, shenzhou15_tle, variant):
+    fake = FakeSpaceTrack("\n".join(make_tle_variant(*shenzhou15_tle, **variant)))
+
+    with pytest.raises(TLEUnavailableError, match="no usable TLE"):
+        _fetch(fake, tmp_path)
+    (entry,) = _record(tmp_path)["requests"]
+    assert entry["outcome"] == "invalid" and entry["file"] is None
+    assert not list((tmp_path / "tle").glob(f"norad{NORAD}_*.tle"))   # nothing cached
+
+    with pytest.raises(TLEUnavailableError):
+        _fetch(fake, tmp_path)
+    assert fake.n_requests == 1
+
+
+@pytest.mark.parametrize("answer", ["bytes", "none"])
+def test_bytes_and_none_answers_are_handled(tmp_path, shenzhou15_tle, answer):
+    text = "\n".join(shenzhou15_tle)
+    fake = FakeSpaceTrack(text.encode() if answer == "bytes" else None)
+
+    if answer == "bytes":
+        assert _fetch(fake, tmp_path)[:2] == shenzhou15_tle
+        assert _record(tmp_path)["requests"][0]["outcome"] == "ok"
+    else:
+        with pytest.raises(TLEUnavailableError):
+            _fetch(fake, tmp_path)
+        assert _record(tmp_path)["requests"][0]["outcome"] == "empty"
+    assert fake.n_requests == 1
+
+
+def test_unexpected_failure_after_the_answer_is_recorded(tmp_path, monkeypatch, shenzhou15_tle):
+    from groundtrack import track
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(track, "_validate_tle", broken)
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+
+    with pytest.raises(OSError, match="disk full"):
+        _fetch(fake, tmp_path)
+    (entry,) = _record(tmp_path)["requests"]
+    assert entry["outcome"] == "error" and "disk full" in entry["error"]
+
+    monkeypatch.undo()
+    with pytest.raises(TLEUnavailableError, match="handling Space-Track's answer failed"):
+        _fetch(fake, tmp_path)
+    assert fake.n_requests == 1
+
+
+@pytest.mark.parametrize("failing_call", [1, 2])
+def test_interrupted_real_save_leaves_no_partial_file(tmp_path, monkeypatch, shenzhou15_tle, failing_call):
+    # Interrupt the first move into place (the TLE file) or the second (the
+    # record) during a real fetch, as a Ctrl-C would.
+    from groundtrack import track
+
+    real_replace, calls = track.os.replace, []
+
+    def replace(src, dst):
+        calls.append(dst)
+        if len(calls) == failing_call:
+            raise KeyboardInterrupt
+        return real_replace(src, dst)
+    monkeypatch.setattr(track.os, "replace", replace)
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+
+    with pytest.raises(KeyboardInterrupt):
+        _fetch(fake, tmp_path)
+    monkeypatch.undo()
+
+    assert _no_temp_files(tmp_path)
+    if failing_call == 2:
+        # The TLE landed before the record (TLE first), so the object counts as
+        # requested and is served without another request.
+        assert _fetch(_NoClient(), tmp_path)[:2] == shenzhou15_tle
+    else:
+        # Interrupted before anything landed: recorded as an error, not retried.
+        with pytest.raises(TLEUnavailableError):
+            _fetch(_NoClient(), tmp_path)
+    assert fake.n_requests == 1
+
+
 def test_different_windows_and_lookbacks_cost_one_request(tmp_path, shenzhou15_tle):
     fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
 

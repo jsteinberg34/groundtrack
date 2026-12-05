@@ -181,9 +181,10 @@ _ALPHA5 = {c: 10 + i for i, c in enumerate("ABCDEFGHJKLMNPQRSTUVWXYZ")}
 def _tle_checksum_ok(line: str) -> bool:
     """Check the TLE checksum: digits summed, each '-' counts 1, mod 10, over
     the first 68 characters, against the digit in column 69."""
-    if len(line) < 69 or not line[68].isdigit():
+    digits = "0123456789"
+    if len(line) < 69 or line[68] not in digits:
         return False
-    total = sum(int(c) if c.isdigit() else (1 if c == "-" else 0) for c in line[:68])
+    total = sum(int(c) if c in digits else (1 if c == "-" else 0) for c in line[:68])
     return total % 10 == int(line[68])
 
 
@@ -207,15 +208,22 @@ def _validate_tle(line1: str | None, line2: str | None, norad_id: int) -> str | 
     """Return None if the pair is a valid TLE for ``norad_id``, else a reason."""
     if not (line1 and line2):
         return "no TLE pair found"
+    if not (line1.isascii() and line2.isascii()):
+        return "TLE contains non-ASCII characters"
     if not (_tle_checksum_ok(line1) and _tle_checksum_ok(line2)):
         return "TLE checksum is wrong"
     try:
-        numbers = {_tle_catalog_number(line1), _tle_catalog_number(line2)}
+        numbers = (_tle_catalog_number(line1), _tle_catalog_number(line2))
+        day = float(line1[20:32])
+        if not 1.0 <= day < 367.0:
+            raise ValueError(f"epoch day {day} out of range")
         _tle_epoch_utc(line1)
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, OverflowError):
         return "TLE fields cannot be read"
-    if numbers != {int(norad_id)}:
-        return f"TLE is for catalog number {sorted(numbers)[0]}, not {norad_id}"
+    if numbers[0] != numbers[1]:
+        return f"TLE lines 1 and 2 carry different catalog numbers ({numbers[0]}, {numbers[1]})"
+    if numbers[0] != int(norad_id):
+        return f"TLE is for catalog number {numbers[0]}, not {norad_id}"
     return None
 
 
@@ -299,6 +307,9 @@ def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetim
     if last.get("outcome") == "ok":
         reason = (f"its TLE file {tle_dir / str(last.get('file'))} is missing. Restore it from "
                   f"a backup, or supply a TLE yourself.")
+    elif last.get("outcome") == "error":
+        reason = (f"handling Space-Track's answer failed ({last.get('error', 'unknown error')}), "
+                  f"so no TLE was saved.")
     else:
         reason = "Space-Track answered with no usable TLE."
     raise TLEUnavailableError(
@@ -351,6 +362,18 @@ def _atomic_write_text(path: Path, text: str) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    # Make the rename itself durable, so a power cut cannot undo a save that
+    # already returned. Folders cannot be opened this way on Windows, and some
+    # file systems refuse; the file contents are already synced either way.
+    if os.name == "posix":
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
 
 # How long a run waits for another run's TLE request on the same object, and
@@ -437,43 +460,60 @@ def _request_and_cache_tle(st, norad_id: int, analysis_start_utc: datetime,
         limit=10,
         format="tle",
     )
-    if isinstance(tle_text, bytes):
-        tle_text = tle_text.decode("utf-8", errors="replace")
-    elif tle_text is None:
-        tle_text = ""
 
-    lines = [ln.strip() for ln in tle_text.splitlines() if ln.strip()]
-    n_returned = sum(
-        1 for a, b in zip(lines, lines[1:]) if a.startswith("1 ") and b.startswith("2 ")
-    )
+    # From here on Space-Track has answered, so the request is used whatever
+    # happens next. If handling the answer fails unexpectedly, record that
+    # before re-raising, so the next run does not request the object again.
+    record_path = _record_path(tle_dir, norad_id)
     entry = {
         "class": "gp_history",
         "epoch_range": f"{start}--{end}",
         "limit": 10,
         "requested_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "tles_returned": n_returned,
         "groundtrack_version": __version__,
     }
-    record_path = _record_path(tle_dir, norad_id)
+    recorded = False
+    try:
+        if isinstance(tle_text, bytes):
+            tle_text = tle_text.decode("utf-8", errors="replace")
+        elif tle_text is None:
+            tle_text = ""
+        elif not isinstance(tle_text, str):
+            tle_text = str(tle_text)
 
-    l1, l2 = _parse_first_tle_pair(tle_text)
-    problem = _validate_tle(l1, l2, norad_id)
-    if problem:
-        entry.update(outcome="empty" if l1 is None else "invalid",
-                     response_chars=len(tle_text), file=None)
-        _append_request_record(record_path, norad_id, entry)
-        raise TLEUnavailableError(
-            f"Space-Track answered the history request for NORAD {norad_id} ({start} to "
-            f"{end}) with no usable TLE ({problem}). This is recorded in {record_path}, and "
-            f"groundtrack will not ask again, because Space-Track allows one history request "
-            f"per object. " + _supply_hint(norad_id, analysis_start_utc, tle_dir)
+        lines = [ln.strip() for ln in tle_text.splitlines() if ln.strip()]
+        entry["tles_returned"] = sum(
+            1 for a, b in zip(lines, lines[1:]) if a.startswith("1 ") and b.startswith("2 ")
         )
 
-    # TLE first, record second: if the process stops in between, the TLE file
-    # alone already marks the object as requested.
-    _atomic_write_text(cache_path, l1 + "\n" + l2 + "\n")
-    entry.update(outcome="ok", file=cache_path.name)
-    _append_request_record(record_path, norad_id, entry)
+        l1, l2 = _parse_first_tle_pair(tle_text)
+        problem = _validate_tle(l1, l2, norad_id)
+        if problem:
+            entry.update(outcome="empty" if l1 is None else "invalid",
+                         response_chars=len(tle_text), file=None)
+            recorded = True
+            _append_request_record(record_path, norad_id, entry)
+            raise TLEUnavailableError(
+                f"Space-Track answered the history request for NORAD {norad_id} ({start} to "
+                f"{end}) with no usable TLE ({problem}). This is recorded in {record_path}, and "
+                f"groundtrack will not ask again, because Space-Track allows one history request "
+                f"per object. " + _supply_hint(norad_id, analysis_start_utc, tle_dir)
+            )
+
+        # TLE first, record second: if the process stops in between, the TLE
+        # file alone already marks the object as requested.
+        _atomic_write_text(cache_path, l1 + "\n" + l2 + "\n")
+        entry.update(outcome="ok", file=cache_path.name)
+        recorded = True
+        _append_request_record(record_path, norad_id, entry)
+    except BaseException as exc:
+        if not recorded:
+            entry.update(outcome="error", error=f"{type(exc).__name__}: {exc}"[:300], file=None)
+            try:
+                _append_request_record(record_path, norad_id, entry)
+            except Exception:
+                pass  # the original error matters more; a TLE file may still mark the object
+        raise
 
     return l1, l2, cache_path
 
