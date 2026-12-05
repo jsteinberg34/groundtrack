@@ -157,3 +157,117 @@ def test_new_folder_notice_points_at_the_callers_code(tmp_path, monkeypatch, she
 
     (notice,) = [w for w in caught if issubclass(w.category, TLECacheNotice)]
     assert Path(notice.filename).name == Path(__file__).name
+
+
+# --------------------------------------------------------------------------- #
+# Nearest selection
+# --------------------------------------------------------------------------- #
+
+def _manual(cache, name, tle):
+    path = cache / "tle" / f"norad{NORAD}_{name}.tle"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(tle) + "\n", encoding="utf-8")
+    return path
+
+
+def _fetch(cache, selection, t0=T0, client=None):
+    return fetch_tle_best_before_cached(client or _NoClient(), NORAD, t0, cache,
+                                        lookback_days=7, selection=selection)
+
+
+def test_before_is_the_default(tmp_path, shenzhou15_tle):
+    earlier = make_tle_variant(*shenzhou15_tle, epoch=T0 - timedelta(hours=1))
+    later = make_tle_variant(*shenzhou15_tle, epoch=T0 + timedelta(minutes=10))
+    _manual(tmp_path, "a", earlier)
+    _manual(tmp_path, "b", later)
+
+    default = fetch_tle_best_before_cached(_NoClient(), NORAD, T0, tmp_path, lookback_days=7)
+
+    assert default == _fetch(tmp_path, "before")
+    assert default[:2] == earlier
+
+
+def test_nearest_picks_a_closer_tle_after_the_start(tmp_path, shenzhou15_tle, no_login):
+    earlier = make_tle_variant(*shenzhou15_tle, epoch=T0 - timedelta(hours=1))
+    later = make_tle_variant(*shenzhou15_tle, epoch=T0 + timedelta(minutes=10))
+    _manual(tmp_path, "a", earlier)
+    _manual(tmp_path, "b", later)
+
+    result = _build(tmp_path, tle_selection="nearest")
+
+    assert (result["line1"], result["line2"]) == later
+    assert result["tle_age_hours"] < 0
+
+
+def test_nearest_serves_a_window_the_default_refuses(tmp_path, shenzhou15_tle):
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+    earlier_window = _tle_epoch_utc(shenzhou15_tle[0]) - timedelta(days=1)
+
+    with pytest.raises(groundtrack.TLEUnavailableError, match='tle_selection="nearest"'):
+        _fetch(tmp_path, "before", t0=earlier_window)
+    assert _fetch(tmp_path, "nearest", t0=earlier_window)[:2] == shenzhou15_tle
+
+
+def test_nearest_ties_go_to_the_earlier_epoch(tmp_path, shenzhou15_tle):
+    # Quarter days are stored exactly in a TLE epoch field, so the two
+    # distances are exactly equal.
+    noon = datetime(2024, 4, 2, 12, 0, tzinfo=timezone.utc)
+    before = make_tle_variant(*shenzhou15_tle, epoch=noon - timedelta(hours=6))
+    after = make_tle_variant(*shenzhou15_tle, epoch=noon + timedelta(hours=6))
+    assert noon - _tle_epoch_utc(before[0]) == _tle_epoch_utc(after[0]) - noon
+    _manual(tmp_path, "z_before", before)          # sorts after the other by name
+    _manual(tmp_path, "a_after", after)
+
+    assert _fetch(tmp_path, "nearest", t0=noon)[:2] == before
+
+
+def test_nearest_does_not_use_the_exact_request_rule(tmp_path, shenzhou15_tle):
+    # The exact file reproduces old results for "before"; "nearest" just picks
+    # the closest epoch, here a newer TLE in another file.
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+    closer = make_tle_variant(*shenzhou15_tle, epoch=T0 - timedelta(minutes=5))
+    _manual(tmp_path, "closer", closer)
+
+    assert _fetch(tmp_path, "before")[:2] == shenzhou15_tle
+    assert _fetch(tmp_path, "nearest")[:2] == closer
+
+
+@pytest.mark.parametrize("selection", ["before", "nearest"])
+def test_record_only_raises_the_same_way_in_both_modes(tmp_path, selection):
+    with pytest.raises(groundtrack.TLEUnavailableError):
+        _fetch(tmp_path, selection, client=FakeSpaceTrack(""))   # one empty answer, recorded
+
+    fake = FakeSpaceTrack("")
+    with pytest.raises(groundtrack.TLEUnavailableError, match="already requested"):
+        _fetch(tmp_path, selection, client=fake)
+    assert fake.n_requests == 0
+
+
+@pytest.mark.parametrize("selection", ["before", "nearest"])
+def test_both_modes_send_the_same_one_request_when_nothing_is_cached(tmp_path, shenzhou15_tle, selection):
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+
+    _fetch(tmp_path, selection, client=fake)
+    _fetch(tmp_path, selection, client=fake)
+
+    assert fake.n_requests == 1
+
+
+@pytest.mark.parametrize("call", ["fetch", "build"])
+def test_unknown_selection_is_rejected_before_any_folder(tmp_path, call):
+    cache = tmp_path / "cache"
+    with pytest.raises(ValueError, match="TLE selection"):
+        if call == "fetch":
+            _fetch(cache, "closest")
+        else:
+            _build(cache, tle_selection="closest")
+    assert not cache.exists()
+
+
+def test_metadata_records_the_selection(tmp_path, shenzhou15_tle, no_login):
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+
+    _build(tmp_path, tle_selection="nearest", save_metadata_dir=tmp_path / "run")
+
+    meta = json.loads((tmp_path / "run" / "track_metadata.json").read_text(encoding="utf-8"))
+    assert meta["tle_selection"] == "nearest"

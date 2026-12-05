@@ -84,3 +84,25 @@ def test_run_pipeline_wires_stages(tmp_path, monkeypatch):
     # The orchestration return shape.
     assert set(result) == {"track", "boxes", "manifest"}
     assert result["manifest"] == {"manifest": "sentinel"}
+
+
+def test_run_pipeline_passes_tle_options_to_the_track_stage(tmp_path, monkeypatch):
+    t0 = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    track_points = [
+        TrackPoint(time=t0 + timedelta(seconds=10 * i), lat=0.0, lon=0.5 * i, altitude_km=100.0)
+        for i in range(40)
+    ]
+    captured = {}
+
+    def fake_build_track(**kwargs):
+        captured.update(kwargs)
+        return {"track_points": track_points, "line1": "", "line2": ""}
+
+    monkeypatch.setattr("groundtrack.track.build_track_from_norad", fake_build_track)
+    monkeypatch.setattr("groundtrack.download.download_boxes", lambda **kw: {})
+
+    run_pipeline(norad_id=56873, start="2024-04-02T08:40:00Z", end="2024-04-02T09:00:00Z",
+                 cache_dir=tmp_path / "cache", output_dir=tmp_path / "out", event_name="ev",
+                 verbose=False, tle_selection="nearest")
+
+    assert captured["tle_selection"] == "nearest"

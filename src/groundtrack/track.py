@@ -252,16 +252,31 @@ def _read_cached_tles(tle_dir: Path, norad_id: int):
 
 
 def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetime,
-                       exact_path: Path):
+                       exact_path: Path, selection: str = "before"):
     """
     Serve a TLE from the cache by object, or return None if the object has
     nothing cached. Raises if the object has cached TLEs but none usable.
+
+    With ``selection="before"`` (the default):
 
     1. A valid file for the exact request (same start and lookback) wins, so a
        rerun returns exactly what earlier versions returned.
     2. Otherwise the newest TLE epoch at or before the window start, across all
        of the object's files. Equal epochs resolve to the first file by name.
+
+    With ``selection="nearest"``: the TLE whose epoch is closest to the window
+    start, before or after it (ties go to the earlier epoch, then the first file
+    by name). Whether a request is needed does not depend on the selection.
     """
+    if selection == "nearest":
+        entries = _read_cached_tles(tle_dir, norad_id)
+        if entries:
+            path, l1, l2, _ = min(
+                entries, key=lambda e: (abs(e[3] - analysis_start_utc), e[3], e[0].name)
+            )
+            return l1, l2, path
+        return _lookup_record_only(tle_dir, norad_id)
+
     # Fast path for a rerun: the exact file wins anyway, so read only it rather
     # than scanning the whole cache folder (one stat instead of a directory scan).
     if exact_path.is_file():
@@ -285,9 +300,19 @@ def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetim
             f"NORAD {norad_id} already has cached TLEs (epochs {epochs}), but none is at or "
             f"before the analysis start {analysis_start_utc:%Y-%m-%dT%H:%M:%SZ}. groundtrack "
             f"will not request it from Space-Track again, because Space-Track allows one "
-            f"history request per object. " + hint
+            f"history request per object. To use the closest cached TLE anyway, even though "
+            f"it is from after the start, pass tle_selection=\"nearest\". " + hint
         )
 
+    return _lookup_record_only(tle_dir, norad_id)
+
+
+def _lookup_record_only(tle_dir: Path, norad_id: int):
+    """
+    The object has no TLE file: None if it has no request record either (so
+    the one request may be sent), otherwise raise with what the record says.
+    """
+    hint = _supply_hint(norad_id, tle_dir)
     record_path = _record_path(tle_dir, norad_id)
     record = _read_record(record_path, norad_id)
     if record is None:
@@ -469,11 +494,16 @@ def fetch_tle_best_before_cached(
     analysis_start_utc: datetime,
     base_cache_dir: str | Path,
     lookback_days: int = 30,
+    selection: str = "before",
 ):
     """
     Return a TLE for the object whose epoch is <= analysis_start_utc: the one
     cached for this exact start and lookback if present, otherwise the newest
     such TLE in the cache, otherwise one freshly requested from Space-Track.
+
+    With ``selection="nearest"``, the cached TLE whose epoch is closest to
+    analysis_start_utc is returned instead, even if it is after it. Whether a
+    request is sent does not depend on the selection.
 
     Workflow:
         1. Look in the cache for any TLE of this object, whatever window or
@@ -499,10 +529,11 @@ def fetch_tle_best_before_cached(
         - we want this logic to be reusable in the library
     """
     norad_id = _normalize_norad_id(norad_id)
+    _check_selection(selection)
     analysis_start_utc = _as_utc(analysis_start_utc)
     tle_dir = _open_tle_cache(base_cache_dir)
     line1, line2, cache_path, _, _ = _cached_or_requested_tle(
-        st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir
+        st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir, selection
     )
     return line1, line2, cache_path
 
@@ -537,6 +568,20 @@ def _open_tle_cache(base_cache_dir: str | Path) -> Path:
     return tle_dir
 
 
+TLE_SELECTIONS = ("before", "nearest")
+
+
+def _check_selection(selection: str) -> str:
+    """Reject an unknown TLE selection before any cache folder is touched."""
+    if selection not in TLE_SELECTIONS:
+        raise ValueError(
+            f"TLE selection must be one of {TLE_SELECTIONS}, got {selection!r}: \"before\" "
+            f"uses the newest cached TLE at or before the analysis start, \"nearest\" the "
+            f"one closest to it in either direction."
+        )
+    return selection
+
+
 def _tle_origin(path: Path, norad_id: int) -> str:
     """Where a cached TLE file came from, from its name: a Space-Track request
     (``norad{N}_t0..._lb{D}d.tle``), the caller via ``tle=`` (``norad{N}_user_...``),
@@ -550,7 +595,8 @@ def _tle_origin(path: Path, norad_id: int) -> str:
 
 
 def _cached_or_requested_tle(st, norad_id: int, analysis_start_utc: datetime,
-                             base_cache_dir: str | Path, lookback_days: int, tle_dir: Path):
+                             base_cache_dir: str | Path, lookback_days: int, tle_dir: Path,
+                             selection: str = "before"):
     """
     The TLE for one object and window, as
     ``(line1, line2, cache_path, origin, from_cache)``: from the cache if the
@@ -562,7 +608,7 @@ def _cached_or_requested_tle(st, norad_id: int, analysis_start_utc: datetime,
     )
 
     # 1) Cache hit for this object, from any earlier request
-    cached = _lookup_cached_tle(tle_dir, norad_id, analysis_start_utc, cache_path)
+    cached = _lookup_cached_tle(tle_dir, norad_id, analysis_start_utc, cache_path, selection)
     if cached is not None:
         line1, line2, path = cached
         return line1, line2, path, _tle_origin(path, norad_id), True
@@ -697,6 +743,7 @@ def build_track_from_norad(
     username: str | None = None,
     password: str | None = None,
     save_metadata_dir: str | Path | None = None,
+    tle_selection: str = "before",
 ):
     """
     Full front-end track builder:
@@ -718,6 +765,10 @@ def build_track_from_norad(
 
     A naive ``analysis_start_utc`` or ``analysis_end_utc`` is taken to be UTC.
 
+    ``tle_selection`` is ``"before"`` (default: the newest cached TLE at or
+    before the analysis start) or ``"nearest"`` (the cached TLE closest to it,
+    before or after).
+
     Why this exists:
     ----------------
     This is the real replacement for the notebook front half. It gives the
@@ -726,6 +777,7 @@ def build_track_from_norad(
     from . import __version__
 
     norad_id = _normalize_norad_id(norad_id)
+    _check_selection(tle_selection)
     analysis_start_utc = _as_utc(analysis_start_utc)
     analysis_end_utc = _as_utc(analysis_end_utc)
 
@@ -734,7 +786,7 @@ def build_track_from_norad(
 
     tle_dir = _open_tle_cache(base_cache_dir)
     line1, line2, cache_path, tle_origin, tle_from_cache = _cached_or_requested_tle(
-        st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir
+        st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir, tle_selection
     )
     tle_age_hours = (analysis_start_utc - _tle_epoch_utc(line1)).total_seconds() / 3600.0
 
@@ -775,6 +827,7 @@ def build_track_from_norad(
             "analysis_start_utc": analysis_start_utc.isoformat(),
             "analysis_end_utc": analysis_end_utc.isoformat(),
             "lookback_days": lookback_days,
+            "tle_selection": tle_selection,
             "step_seconds": step_seconds,
             "cache_path": str(cache_path),
             "tle_epoch_utc": sat.epoch.utc_iso(),

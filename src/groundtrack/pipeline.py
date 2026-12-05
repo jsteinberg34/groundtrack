@@ -87,6 +87,8 @@ def run_pipeline(
     username: str | None = None,
     password: str | None = None,
     verbose: bool = True,
+    # --- TLE (appended so positional calls keep working) ---
+    tle_selection: str = "before",
 ) -> dict:
     """
     Full end-to-end pipeline: NORAD ID -> waveforms on disk.
@@ -117,6 +119,9 @@ def run_pipeline(
                         every run: it records which objects have used their
                         one Space-Track history request (see the "Space-Track
                         usage and limits" docs page).
+        tle_selection:  "before" (default) uses the newest cached TLE at or
+                        before ``start``; "nearest" uses the cached TLE whose
+                        epoch is closest to ``start``, even if after it.
         output_dir:     Base directory for all output. A subdirectory
                         named event_name will be created here.
         event_name:     Name for this run, used as the output folder name.
@@ -165,6 +170,7 @@ def run_pipeline(
         step_seconds=step_seconds,
         username=username,
         password=password,
+        tle_selection=tle_selection,
     )
 
     track_points = track_result["track_points"]
