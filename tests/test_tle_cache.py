@@ -345,6 +345,59 @@ def test_waiting_for_a_live_lock_times_out(tmp_path, monkeypatch):
     assert lock.exists()
 
 
+# --------------------------------------------------------------------------- #
+# Login only when a request is needed
+# --------------------------------------------------------------------------- #
+
+def _no_credentials(monkeypatch):
+    monkeypatch.delenv("SPACETRACK_USER", raising=False)
+    monkeypatch.delenv("SPACETRACK_PASS", raising=False)
+
+
+def test_cached_build_needs_no_credentials_and_never_logs_in(tmp_path, monkeypatch, shenzhou15_tle):
+    from groundtrack import track
+
+    _no_credentials(monkeypatch)
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+    logins = []
+    real = track.load_spacetrack_client
+    monkeypatch.setattr(track, "load_spacetrack_client",
+                        lambda **kw: logins.append(kw) or real(**kw))
+
+    result = track.build_track_from_norad(
+        NORAD, T0, T0 + timedelta(minutes=1), tmp_path, lookback_days=7
+    )
+
+    assert result["line1"] == shenzhou15_tle[0]
+    assert logins == []
+
+
+def test_uncached_build_without_credentials_raises_the_credentials_error(tmp_path, monkeypatch):
+    from groundtrack import track
+
+    _no_credentials(monkeypatch)
+    with pytest.raises(ValueError, match="credentials"):
+        track.build_track_from_norad(NORAD, T0, T0 + timedelta(minutes=1), tmp_path)
+    assert not list((tmp_path / "tle").glob("norad*"))   # nothing recorded
+
+
+def test_lazy_client_logs_in_once_and_forwards_calls(monkeypatch, shenzhou15_tle):
+    from groundtrack import track
+
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+    logins = []
+    monkeypatch.setattr(track, "load_spacetrack_client",
+                        lambda **kw: logins.append(kw) or fake)
+
+    client = track._LazySpaceTrackClient(username="u", password="p")
+    assert logins == []
+    client.gp_history(norad_cat_id=1)
+    client.gp_history(norad_cat_id=2)
+
+    assert logins == [{"username": "u", "password": "p"}]
+    assert fake.n_requests == 2
+
+
 def test_error_type_is_a_runtime_error_exported_from_the_package():
     assert issubclass(TLEUnavailableError, RuntimeError)
     assert groundtrack.TLEUnavailableError is TLEUnavailableError

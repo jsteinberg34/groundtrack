@@ -67,6 +67,28 @@ def load_spacetrack_client(username: str | None = None, password: str | None = N
     return SpaceTrackClient(identity=username, password=password)
 
 
+class _LazySpaceTrackClient:
+    """
+    Stands in for a SpaceTrackClient and creates the real one (a login) only
+    when a request is actually sent. A run served from the TLE cache then needs
+    no credentials and never logs in; Space-Track throttles logins separately
+    from requests.
+    """
+
+    def __init__(self, username: str | None, password: str | None):
+        self._username = username
+        self._password = password
+        self._client = None
+
+    def __getattr__(self, name):
+        # Only reached for attributes not set in __init__, i.e. client methods.
+        if self._client is None:
+            self._client = load_spacetrack_client(
+                username=self._username, password=self._password
+            )
+        return getattr(self._client, name)
+
+
 def _cache_key(norad_id: int, analysis_start_utc: datetime, lookback_days: int) -> str:
     """
     Build a deterministic cache filename for the TLE request.
@@ -616,7 +638,8 @@ def build_track_from_norad(
     This is the real replacement for the notebook front half. It gives the
     library a clean way to start from a NORAD ID and analysis window.
     """
-    st = load_spacetrack_client(username=username, password=password)
+    # Logs in only if the TLE has to be requested; cached runs need no credentials.
+    st = _LazySpaceTrackClient(username=username, password=password)
 
     line1, line2, cache_path = fetch_tle_best_before_cached(
         st=st,
