@@ -35,8 +35,8 @@ SPACETRACK_DOCS_URL = "https://groundtrack.readthedocs.io/en/latest/spacetrack.h
 
 # A TLE whose epoch is further than this from the analysis start triggers
 # TLEAgeWarning. Among 317 re-entries in 2025, the TLE groundtrack picked was
-# this old in about 3% of cases; a TLE a day or more older than the best one
-# moved the ground track by a median 150 km or more.
+# this old in 8 cases (2.5%); a TLE more than a day older than the one picked
+# moved the ground track by a median 165 km.
 TLE_AGE_WARNING_HOURS = 24.0
 
 
@@ -892,11 +892,12 @@ def build_track_from_norad(
 
     ``tle`` supplies the TLE yourself: ``(line1, line2)`` or a path to a file
     holding one TLE for the object. It is checked, then used exactly; the cache
-    is not consulted, Space-Track is not contacted, and ``tle_selection`` and
-    ``lookback_days`` are ignored. With ``save_tle=True`` (default) it is saved
-    as ``<cache_dir>/tle/norad{N}_user_{EPOCH}.tle``, so later runs for this
-    object reuse it, and groundtrack will then not request the object from
-    Space-Track; delete that file to undo it. With ``save_tle=False`` nothing
+    is not searched for a TLE, Space-Track is not contacted, and
+    ``tle_selection`` and ``lookback_days`` are ignored. With ``save_tle=True``
+    (default) it is saved as ``<cache_dir>/tle/norad{N}_user_{EPOCH}.tle``, so
+    later runs for this object can use it under the usual selection rules, and
+    groundtrack will then not request the object from Space-Track; delete that
+    file to undo it. With ``save_tle=False`` nothing
     is written and ``cache_path`` is None: use this when your own system keeps
     the TLEs.
 

@@ -127,11 +127,12 @@ def run_pipeline(
                         epoch is closest to ``start``, even if after it.
         tle:            Supply the TLE yourself: (line1, line2) or a path to a
                         file holding one TLE for the object. Used exactly; the
-                        cache and Space-Track are not consulted, and
-                        tle_selection and lookback_days are ignored. Saved to
-                        the cache unless save_tle=False, after which groundtrack
-                        will not request this object (delete
-                        <cache_dir>/tle/norad{N}_user_*.tle to undo).
+                        cache is not searched for a TLE, Space-Track is not
+                        contacted, and tle_selection and lookback_days are
+                        ignored. Saved to the cache unless save_tle=False; once
+                        saved, groundtrack will not request this object from
+                        Space-Track (delete <cache_dir>/tle/norad{N}_user_*.tle
+                        to undo).
         save_tle:       False to use ``tle`` without writing anything to the
                         cache, for systems that keep their own TLE store.
         output_dir:     Base directory for all output. A subdirectory

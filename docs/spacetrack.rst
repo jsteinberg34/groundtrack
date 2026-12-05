@@ -19,7 +19,7 @@ What groundtrack sends
 groundtrack sends **at most one** ``gp_history`` **request per object per cache folder that Space-Track answers.** For object N and an analysis window starting at ``start``, the request asks for N's TLEs between ``start - lookback_days`` and ``start``, newest first, at most 10, and groundtrack stores only the newest of them. ``run_pipeline`` and ``build_track_from_norad`` use ``lookback_days=7``; ``fetch_tle_best_before_cached`` defaults to 30.
 
 - If the cache already holds anything for N (a TLE from any earlier window or lookback, a TLE you supplied, or a record of an earlier request), groundtrack sends **nothing** and uses the cache.
-- A TLE you pass with ``tle=`` is used without any lookup, login or request (see `Supplying a TLE yourself`_).
+- A TLE you pass with ``tle=`` is used without searching the cache for one, logging in or sending a request (see `Supplying a TLE yourself`_).
 - Once Space-Track has answered, the request counts as used whatever the answer was: a TLE, no TLE, or an answer groundtrack could not handle. All three are recorded.
 - groundtrack logs in to Space-Track only when it is about to send a request. A run served from the cache needs no credentials and never logs in.
 - From 0.6.2, groundtrack never repeats a request to repair or refresh the cache. When the cache cannot serve a window, it raises ``TLEUnavailableError`` and explains what to do (see below).
@@ -43,7 +43,7 @@ For each window, groundtrack reads every ``norad{N}_*.tle`` file for the object 
 1. the file saved for exactly the same window start and lookback, if there is one, so rerunning an analysis gives exactly the TLE it gave before;
 2. otherwise the TLE whose epoch (read from the TLE itself, not the file name) is the newest at or before the window start.
 
-That is the default, ``tle_selection="before"``. With ``tle_selection="nearest"`` groundtrack instead uses the cached TLE whose epoch is closest to the window start, even if it is from after it (its age is then reported as negative). Use it, for example, when the only cached TLE was fetched for a later window. The selection never changes whether a request is sent.
+That is the default, ``tle_selection="before"``. With ``tle_selection="nearest"`` groundtrack instead uses the cached TLE whose epoch is closest to the window start, even if it is from after it (its age is then reported as negative). Use it, for example, when the only cached TLE was fetched for a later window. It always reads all of the object's files, so a damaged file for the object raises even where the default would have used the exact file. The selection never changes whether a request is sent.
 
 Every cached TLE is checked: both lines must have valid checksums and carry the object's catalog number. ``norad{N}.json`` records each Space-Track request, and only those: the query, when it was sent (UTC), its outcome (``ok``, ``empty``, ``invalid`` or ``error``), how many TLEs came back, the file written and the groundtrack version.
 
@@ -57,7 +57,7 @@ Every cached TLE is checked: both lines must have valid checksums and carry the 
 
 When groundtrack creates a ``tle`` folder that did not exist before, it emits a ``TLECacheNotice`` warning as a reminder. If the new folder is intended, filter it with ``warnings.filterwarnings("ignore", category=groundtrack.TLECacheNotice)``.
 
-Caches written by earlier versions are read as they are: nothing is renamed, rewritten or deleted, and reading the cache never writes to it. The only writes are a new request's TLE and record, and a TLE you pass with ``tle=``, which adds one new file.
+Caches written by earlier versions are read as they are: nothing is renamed, rewritten or deleted, and reading the cache never writes to it. The only writes are a new request's TLE and record, and a TLE you pass with ``tle=``, which adds at most one new file.
 
 When groundtrack will not send a request
 ----------------------------------------
@@ -83,16 +83,20 @@ Pass the TLE to ``run_pipeline`` or ``build_track_from_norad`` with ``tle=``, ei
    run_pipeline(..., tle=(line1, line2))
    run_pipeline(..., tle="shenzhou15.tle")     # a name line and blank lines are fine
 
-groundtrack checks it (both checksums, and that it is a TLE for ``norad_id``) and then uses it exactly: it does not look in the cache, log in or contact Space-Track, and ``tle_selection`` and ``lookback_days`` are ignored. A file must hold exactly one TLE for the object.
+groundtrack checks it (both checksums, and that it is a TLE for ``norad_id``) and then uses it exactly: it does not search the cache for a TLE, log in or contact Space-Track, and ``tle_selection`` and ``lookback_days`` are ignored (``track_metadata.json`` records both as ``null``). A file must hold exactly one TLE for the object; TLEs for other objects and repeated copies are ignored, and a relative path is taken from the working directory, not ``cache_dir``.
+
+A TLE that fails these checks, TLE text passed as a single string, or a sequence of other than two lines raises ``ValueError``; any other type raises ``TypeError``; a missing file raises ``FileNotFoundError``. Nothing is written in any of these cases.
 
 By default the TLE is also saved, as ``<cache_dir>/tle/norad{N}_user_{EPOCH}.tle``, so later runs for that object can reuse it without ``tle=``. Two consequences:
 
 - **groundtrack will not request that object from Space-Track** from then on, as for any object with a cached TLE. To undo it, delete that ``_user_`` file; nothing else in the cache changes when you supply a TLE.
-- The saved TLE joins the cache as one more candidate, so a later run without ``tle=`` picks among the cached TLEs by the usual rules.
+- The saved TLE joins the cache as one more candidate, so a later run without ``tle=`` picks among the cached TLEs by the usual rules. In particular, rerunning exactly the same window and lookback as an earlier Space-Track request returns that request's TLE (the exact-file rule above), not the one you saved; pass ``tle=`` again, or use ``tle_selection="nearest"``, to use yours.
 
-Passing the same TLE again reuses the saved file, also when it comes from another Space-Track source and differs only in its element-set number and checksum. A different TLE with the same epoch is refused with an error naming the saved file; delete that file if it was wrong.
+Passing the same TLE again reuses the saved file, also when it comes from another Space-Track source and differs only in its element-set number and checksum. The run then reports the saved copy's lines, which describe the same orbit. A different TLE with the same epoch (to the second), or an unreadable saved file, raises ``ValueError`` naming the saved file; delete it if it was wrong.
 
 With ``save_tle=False`` nothing is written: the TLE is used for that run only and ``cache_path`` is ``None``. Use this when your own system keeps the TLEs (see `Near-real-time use`_).
+
+From 0.7.0, ``tle=`` is the preferred way to supply a TLE; files placed in the cache by hand keep working.
 
 Where to get a TLE:
 
@@ -117,11 +121,11 @@ Which TLE a run used
 
    import json
    m = json.load(open("data/outputs/shenzhou15_reentry/track_metadata.json"))
-   run_pipeline(..., tle=(m["line1"], m["line2"]))
+   run_pipeline(..., tle=(m["line1"], m["line2"]), save_tle=False)
 
 When changing the TLE or the window, use a new ``event_name``: boxes already downloaded in a run folder are skipped, so their waveforms would come from the earlier track.
 
-A ``TLEAgeWarning`` is emitted when the TLE's epoch is more than 24 hours from the analysis start, before or after. Among 317 re-entries in 2025 the TLE groundtrack picked was that far from the window in about 3% of cases. A TLE 12 to 24 hours older than the best one moved the ground track by a median 48 km and 2.5 minutes, and one over 24 hours older by a median 150 km or more, against a 200 km default corridor. Filter it with ``warnings.filterwarnings("ignore", category=groundtrack.TLEAgeWarning)`` if the TLE is intended.
+A ``TLEAgeWarning`` is emitted when the TLE's epoch is more than 24 hours from the analysis start, before or after. Among 317 re-entries in 2025, the TLE groundtrack picked was more than 24 hours from the window start in 8 cases (2.5%). Replacing it with the TLE issued before it moved the ground track by a median 48 km and 2.5 minutes when that TLE was 12 to 24 hours older (26 cases), and by a median 165 km and 8 minutes when it was more than 24 hours older (9 cases), against a 200 km default corridor. Filter it with ``warnings.filterwarnings("ignore", category=groundtrack.TLEAgeWarning)`` if the TLE is intended.
 
 What groundtrack cannot protect you from
 ----------------------------------------
@@ -147,4 +151,3 @@ Versions up to 0.6.1 named each cached TLE after the request rather than the obj
 - cached TLEs are validated: a file with no readable TLE, which earlier versions silently replaced with a new request, now raises ``TLEUnavailableError``, as do files with a wrong checksum or another object's TLE, which earlier versions used as they were;
 - after Space-Track answers with no usable TLE, the object is not requested again.
 
-From 0.7.0, ``tle=`` is the preferred way to supply a TLE; files placed in the cache by hand keep working.

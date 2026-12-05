@@ -26,10 +26,10 @@ Parameters Reference
 
 **Propagation**
 
-- ``lookback_days`` (default: 7) — how far back to search for a valid TLE before the analysis start time
+- ``lookback_days`` (default: 7): how far back to search for a valid TLE before the analysis start time (ignored when ``tle`` is given)
 - ``step_seconds`` (default: 1) — time step between propagated track points in seconds
-- ``tle`` (default: ``None``): supply the TLE yourself, as ``(line1, line2)`` or a path to a file holding one TLE for the object. It is used exactly, with no cache lookup or Space-Track request, and ``tle_selection`` and ``lookback_days`` are then ignored. See :doc:`../spacetrack`
-- ``save_tle`` (default: ``True``): save a supplied ``tle`` to the cache so later runs reuse it (groundtrack then will not request that object). ``False`` writes nothing, for systems that keep their own TLE store
+- ``tle`` (default: ``None``): supply the TLE yourself, as ``(line1, line2)`` or a path to a file holding one TLE for the object. It is used exactly, without searching the cache for a TLE or contacting Space-Track, and ``tle_selection`` and ``lookback_days`` are then ignored. See :doc:`../spacetrack`
+- ``save_tle`` (default: ``True``): save a supplied ``tle`` to the cache, where later runs can use it under the usual selection rules (groundtrack then will not request that object). ``False`` writes nothing, for systems that keep their own TLE store
 - ``tle_selection`` (default: ``"before"``): ``"before"`` uses the newest cached TLE at or before ``start``; ``"nearest"`` the cached TLE closest to ``start``, even if after it
 
 Each run writes ``track_metadata.json`` to ``<output_dir>/<event_name>/`` with the TLE lines, its epoch, age and origin, the selection mode and the groundtrack version.
