@@ -162,6 +162,7 @@ groundtrack keeps to this through its TLE cache in `<cache_dir>/tle/`:
 - It never re-requests an object to repair or refresh the cache. When the cache cannot serve a window, it raises `TLEUnavailableError` and says how to supply a TLE yourself.
 - **Use the same `cache_dir` for every run, project and environment, and do not delete it.** It is the only record of which objects have used their one request; a new folder would request them again. Where a shared folder is not possible, supply the TLEs yourself.
 - To supply a TLE yourself, save its two lines as `<cache_dir>/tle/norad{N}_manual.tle`. For this year's events, look the object up on space-track.org; for earlier years, use Space-Track's yearly bulk TLE files.
+- Run one groundtrack job at a time per machine: two runs on the same object at once could both request it.
 - groundtrack cannot see requests made through other cache folders, other tools, other machines or the Space-Track website.
 
 See [Space-Track usage and limits](https://groundtrack.readthedocs.io/en/latest/spacetrack.html) in the documentation for the full rules, the cache layout and near-real-time use.
@@ -280,7 +281,7 @@ however many boxes download at once (`max_workers`) or how many threads each
 uses (`threads_per_client`). Requests beyond that wait their turn. Three is the
 limit SCEDC publishes, applied to every provider, since FDSN archives are shared
 research infrastructure. The limit is per run and is recorded in the manifest as
-`provider_concurrency_limit`.
+`provider_concurrency_limit`, so run one groundtrack job at a time per machine.
 
 **Supported with `providers="auto"`** (26 archives). `EARTHSCOPE` is queried for
 every box; the rest are selected by region:
