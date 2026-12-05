@@ -7,6 +7,7 @@ is looked up by object, not by the window or lookback a file was saved under.
 TLE variants are synthesised from the committed Shenzhou-15 TLE (conftest).
 """
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -150,6 +151,124 @@ def test_invalid_cached_tle_raises_naming_the_file(tmp_path, shenzhou15_tle, var
 
     with pytest.raises(TLEUnavailableError, match=path.name):
         _fetch(_NoClient(), tmp_path, t0=T0 + timedelta(hours=1))
+
+
+# --------------------------------------------------------------------------- #
+# The request record
+# --------------------------------------------------------------------------- #
+
+def _record(cache_dir, norad=NORAD):
+    return json.loads((cache_dir / "tle" / f"norad{norad}.json").read_text(encoding="utf-8"))
+
+
+def _no_temp_files(cache_dir):
+    return not list((cache_dir / "tle").glob(".tmp-*"))
+
+
+def test_cache_miss_sends_one_request_and_records_it(tmp_path, shenzhou15_tle):
+    older = make_tle_variant(*shenzhou15_tle, epoch=EPOCH - timedelta(hours=6))
+    fake = FakeSpaceTrack("\n".join([*shenzhou15_tle, *older]))   # newest first
+
+    l1, l2, path = _fetch(fake, tmp_path)
+
+    assert fake.n_requests == 1
+    assert (l1, l2) == shenzhou15_tle
+    record = _record(tmp_path)
+    assert record["schema"] == 1 and record["norad_id"] == NORAD
+    (entry,) = record["requests"]
+    assert entry["class"] == "gp_history"
+    assert entry["outcome"] == "ok"
+    assert entry["tles_returned"] == 2
+    assert entry["file"] == path.name
+    assert entry["epoch_range"] == "2024-03-26T08:40:00Z--2024-04-02T08:40:00Z"
+    assert entry["groundtrack_version"] == groundtrack.__version__
+    assert entry["requested_utc"].endswith("Z")
+    assert _no_temp_files(tmp_path)
+
+
+def test_different_windows_and_lookbacks_cost_one_request(tmp_path, shenzhou15_tle):
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+
+    _fetch(fake, tmp_path)
+    _fetch(fake, tmp_path, t0=T0 + timedelta(minutes=1))
+    _fetch(fake, tmp_path, t0=T0 + timedelta(hours=1), lookback=30)
+
+    assert fake.n_requests == 1
+
+
+def test_empty_answer_is_recorded_and_never_retried(tmp_path):
+    fake = FakeSpaceTrack("")
+
+    with pytest.raises(RuntimeError):            # TLEUnavailableError, a RuntimeError
+        _fetch(fake, tmp_path)
+    (entry,) = _record(tmp_path)["requests"]
+    assert entry["outcome"] == "empty" and entry["tles_returned"] == 0
+
+    with pytest.raises(TLEUnavailableError) as err:
+        _fetch(fake, tmp_path, t0=T0 + timedelta(hours=1))
+    assert entry["requested_utc"] in str(err.value)   # names the earlier request
+    assert fake.n_requests == 1
+    assert _no_temp_files(tmp_path)
+
+
+def test_manual_tle_is_used_after_an_empty_answer(tmp_path, shenzhou15_tle):
+    # The way out the error message describes: save a TLE as norad{N}_manual.tle.
+    with pytest.raises(TLEUnavailableError):
+        _fetch(FakeSpaceTrack(""), tmp_path)
+    manual = tmp_path / "tle" / f"norad{NORAD}_manual.tle"
+    manual.write_text("\n".join(shenzhou15_tle) + "\n", encoding="utf-8")
+
+    l1, l2, path = _fetch(_NoClient(), tmp_path)
+
+    assert (l1, l2) == shenzhou15_tle and path == manual
+
+
+def test_failure_before_an_answer_records_nothing_and_can_retry(tmp_path, shenzhou15_tle):
+    down = FakeSpaceTrack("", raises=ConnectionError("Space-Track unreachable"))
+
+    with pytest.raises(ConnectionError):
+        _fetch(down, tmp_path)
+    assert not list((tmp_path / "tle").iterdir())    # no record, no TLE file
+
+    up = FakeSpaceTrack("\n".join(shenzhou15_tle))
+    assert _fetch(up, tmp_path)[:2] == shenzhou15_tle
+    assert up.n_requests == 1
+
+
+def test_recorded_request_with_missing_tle_file_raises(tmp_path, shenzhou15_tle):
+    _, _, path = _fetch(FakeSpaceTrack("\n".join(shenzhou15_tle)), tmp_path)
+    path.unlink()
+
+    with pytest.raises(TLEUnavailableError, match=path.name) as err:
+        _fetch(_NoClient(), tmp_path)
+    assert "missing" in str(err.value)
+
+
+def test_corrupt_record_raises_naming_it(tmp_path):
+    record = tmp_path / "tle" / f"norad{NORAD}.json"
+    record.parent.mkdir(parents=True)
+    record.write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(TLEUnavailableError, match=record.name):
+        _fetch(_NoClient(), tmp_path)
+
+
+def test_interrupted_save_leaves_no_partial_file(tmp_path, monkeypatch, shenzhou15_tle):
+    from groundtrack import track
+
+    target = tmp_path / "tle" / "norad56873.json"
+    target.parent.mkdir(parents=True)
+    target.write_text("original", encoding="utf-8")
+
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(track.os, "replace", stop)
+
+    with pytest.raises(KeyboardInterrupt):
+        track._atomic_write_text(target, "new contents")
+
+    assert target.read_text(encoding="utf-8") == "original"   # complete old file
+    assert _no_temp_files(tmp_path)                            # no partial new one
 
 
 def test_error_type_is_a_runtime_error_exported_from_the_package():
