@@ -341,8 +341,9 @@ def _read_record(record_path: Path, norad_id: int, analysis_start_utc: datetime)
     except ValueError as exc:
         raise TLEUnavailableError(
             f"The request record {record_path} cannot be read ({exc}). Without it groundtrack "
-            f"cannot tell whether NORAD {norad_id} already used its one Space-Track history "
-            f"request, so it will not send one. Fix or remove that file. "
+            f"cannot tell whether NORAD {norad_id} was already requested, and Space-Track "
+            f"allows one history request per object, so it will not send one. Fix or remove "
+            f"that file. "
             + _supply_hint(norad_id, analysis_start_utc, record_path.parent)
         ) from exc
     return record

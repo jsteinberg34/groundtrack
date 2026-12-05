@@ -360,14 +360,16 @@ class FakeSpaceTrack:
     Every call is recorded in ``calls`` (its keyword arguments), so a test can
     assert how many history requests groundtrack actually sent. Pass ``""`` as
     the text to simulate Space-Track answering with no TLE, ``raises`` to
-    simulate a failure before any answer arrives, and ``delay`` (seconds) to
-    hold each call open so concurrent callers overlap.
+    simulate a failure before any answer arrives, ``delay`` (seconds) to hold
+    each call open, and ``gate`` (a ``threading.Event``) to hold each call open
+    until a test releases it, so concurrent callers overlap deterministically.
     """
 
-    def __init__(self, tle_text, raises=None, delay=0.0):
+    def __init__(self, tle_text, raises=None, delay=0.0, gate=None):
         self._tle_text = tle_text
         self._raises = raises
         self._delay = delay
+        self._gate = gate
         self._lock = threading.Lock()
         self.calls = []
 
@@ -378,6 +380,8 @@ class FakeSpaceTrack:
     def gp_history(self, **kwargs):
         with self._lock:
             self.calls.append(kwargs)
+        if self._gate is not None and not self._gate.wait(timeout=10):
+            raise AssertionError("FakeSpaceTrack gate was never released")
         if self._delay:
             time.sleep(self._delay)
         if self._raises is not None:
@@ -413,18 +417,24 @@ def make_tle_variant(line1, line2, epoch=None, catalog=None, bad_checksum=False)
     """
     Return ``(line1, line2)`` with the epoch and/or catalog number replaced.
 
-    ``epoch`` is a UTC datetime written into line 1 (YYDDD.DDDDDDDD);
-    ``catalog`` is the 5-character catalog field (e.g. ``"56874"`` or the
-    Alpha-5 form ``"A0058"``) written into both lines. With ``bad_checksum``
-    the line-1 checksum digit is made wrong on purpose.
+    ``epoch`` is a UTC datetime written into line 1 (YYDDD.DDDDDDDD). The field
+    holds 1e-8 day (about 0.86 ms), so the written epoch can differ from the
+    requested one by up to half that: for a test at an exact boundary, read the
+    epoch back from the line instead of assuming it. ``catalog`` is the
+    5-character catalog field (e.g. ``"56874"`` or the Alpha-5 form ``"A0058"``)
+    written into both lines. With ``bad_checksum`` the line-1 checksum digit is
+    made wrong on purpose.
     """
     if epoch is not None:
         epoch = epoch.astimezone(timezone.utc)
         start_of_year = datetime(epoch.year, 1, 1, tzinfo=timezone.utc)
-        day = (epoch - start_of_year).total_seconds() / 86400.0 + 1.0
+        day = round((epoch - start_of_year).total_seconds() / 86400.0 + 1.0, 8)
+        days_in_year = (datetime(epoch.year + 1, 1, 1, tzinfo=timezone.utc) - start_of_year).days
+        assert 1.0 <= day < days_in_year + 1, f"epoch {epoch} rounds outside its year"
         field = f"{epoch.year % 100:02d}{day:012.8f}"
         line1 = line1[:18] + field + line1[32:]
     if catalog is not None:
+        assert len(catalog) == 5, f"catalog field must be 5 characters, got {catalog!r}"
         line1 = line1[:2] + catalog + line1[7:]
         line2 = line2[:2] + catalog + line2[7:]
     line1, line2 = _with_checksum(line1), _with_checksum(line2)

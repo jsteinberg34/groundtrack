@@ -21,6 +21,10 @@ from groundtrack.track import TLECacheNotice, TLEUnavailableError, fetch_tle_bes
 
 from conftest import FakeSpaceTrack, make_tle_variant, write_legacy_cache_file
 
+# Most tests use a fresh cache folder, which correctly emits TLECacheNotice;
+# keep that out of the run summary. The notice tests capture it explicitly.
+pytestmark = pytest.mark.filterwarnings("ignore::groundtrack.track.TLECacheNotice")
+
 NORAD = 56873
 T0 = datetime(2024, 4, 2, 8, 40, 0, tzinfo=timezone.utc)     # Shenzhou-15 window start
 EPOCH = datetime(2024, 4, 2, 5, 50, 34, tzinfo=timezone.utc)  # its real TLE epoch (approx.)
@@ -146,6 +150,23 @@ def test_every_spelling_of_one_norad_id_shares_one_request(tmp_path, shenzhou15_
 def test_invalid_norad_ids_are_rejected_before_any_request(tmp_path, bad):
     with pytest.raises((TypeError, ValueError)):
         fetch_tle_best_before_cached(_NoClient(), bad, T0, tmp_path, lookback_days=7)
+
+
+def test_tle_exactly_at_the_window_start_is_used(tmp_path, shenzhou15_tle):
+    from groundtrack.track import _tle_epoch_utc
+
+    write_legacy_cache_file(tmp_path, NORAD, T0 - timedelta(days=1), 7, *shenzhou15_tle)
+    at_start = _tle_epoch_utc(shenzhou15_tle[0])    # "at or before" includes equal
+
+    assert _fetch(_NoClient(), tmp_path, t0=at_start)[:2] == shenzhou15_tle
+
+
+@pytest.mark.parametrize("yy, year", [("57", 1957), ("99", 1999), ("00", 2000), ("56", 2056)])
+def test_two_digit_tle_years(yy, year):
+    from groundtrack.track import _tle_epoch_utc
+
+    line1 = "1 56873U 22162C   " + yy + "001.50000000" + " " * 37
+    assert _tle_epoch_utc(line1) == datetime(year, 1, 1, 12, tzinfo=timezone.utc)
 
 
 # --------------------------------------------------------------------------- #
@@ -415,10 +436,20 @@ def test_interrupted_save_leaves_no_partial_file(tmp_path, monkeypatch, shenzhou
 # Per-object lock
 # --------------------------------------------------------------------------- #
 
-def test_two_threads_on_one_uncached_object_send_one_request(tmp_path, shenzhou15_tle):
-    # The delay holds the first request open so the second thread is
-    # guaranteed to arrive while it is in flight.
-    fake = FakeSpaceTrack("\n".join(shenzhou15_tle), delay=0.5)
+def test_two_threads_on_one_uncached_object_send_one_request(tmp_path, monkeypatch, shenzhou15_tle):
+    # Deterministic overlap: the first request is held open until the second
+    # thread is seen waiting on the lock (its first poll sleep), so the test
+    # cannot pass by the second thread simply arriving late.
+    from groundtrack import track
+
+    gate = threading.Event()
+    real_sleep = track.time.sleep
+
+    def sleep(seconds):
+        gate.set()
+        real_sleep(seconds)
+    monkeypatch.setattr(track.time, "sleep", sleep)
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle), gate=gate)
     results, errors = [], []
 
     def run():
@@ -607,6 +638,80 @@ def test_generic_cache_dir_helper_stays_silent(tmp_path):
         warnings.simplefilter("always")
         get_tle_cache_dir(tmp_path / "other")
     assert _notices(caught) == []
+
+
+# --------------------------------------------------------------------------- #
+# What every refusal tells the user
+# --------------------------------------------------------------------------- #
+
+def _refusal_after_empty_answer(cache, tle):
+    with pytest.raises(TLEUnavailableError):
+        _fetch(FakeSpaceTrack(""), cache)
+    return lambda: _fetch(_NoClient(), cache)
+
+
+def _refusal_corrupt_file(cache, tle):
+    write_legacy_cache_file(cache, NORAD, T0, 7, "garbage", "")
+    return lambda: _fetch(_NoClient(), cache)
+
+
+def _refusal_corrupt_record(cache, tle):
+    (cache / "tle").mkdir(parents=True)
+    (cache / "tle" / f"norad{NORAD}.json").write_text("{not json", encoding="utf-8")
+    return lambda: _fetch(_NoClient(), cache)
+
+
+def _refusal_missing_file(cache, tle):
+    _, _, path = _fetch(FakeSpaceTrack("\n".join(tle)), cache)
+    path.unlink()
+    return lambda: _fetch(_NoClient(), cache)
+
+
+def _refusal_all_after_start(cache, tle):
+    write_legacy_cache_file(cache, NORAD, T0, 7, *tle)
+    return lambda: _fetch(_NoClient(), cache, t0=EPOCH - timedelta(days=1))
+
+
+@pytest.mark.parametrize("setup", [
+    _refusal_after_empty_answer, _refusal_corrupt_file, _refusal_corrupt_record,
+    _refusal_missing_file, _refusal_all_after_start,
+])
+def test_every_refusal_explains_the_limit_and_the_alternative(tmp_path, shenzhou15_tle, setup):
+    refused = setup(tmp_path, shenzhou15_tle)
+
+    with pytest.raises(TLEUnavailableError) as err:
+        refused()
+
+    message = str(err.value)
+    assert "one history request per object" in message
+    assert f"norad{NORAD}_manual.tle" in message
+    assert groundtrack.track.SPACETRACK_DOCS_URL in message
+
+
+@pytest.mark.parametrize("start_year, expected", [
+    (2025, "yearly bulk TLE file for 2025"),
+    (2026, "space-track.org, by searching NORAD ID 56873"),
+])
+def test_hint_names_the_source_for_the_events_year(tmp_path, monkeypatch, start_year, expected):
+    # A fixed clock, so the test does not change meaning at New Year.
+    from groundtrack import track
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 6, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(track, "datetime", FixedClock)
+
+    start = datetime(start_year, 3, 1, tzinfo=timezone.utc)
+    assert expected in track._supply_hint(NORAD, start, tmp_path)
+
+
+def test_readme_and_docs_index_link_the_limits_page():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    assert groundtrack.track.SPACETRACK_DOCS_URL in (root / "README.md").read_text(encoding="utf-8")
+    assert "   spacetrack\n" in (root / "docs" / "index.rst").read_text(encoding="utf-8")
 
 
 def test_error_and_notice_types_are_exported_from_the_package():
