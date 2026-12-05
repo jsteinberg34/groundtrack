@@ -8,8 +8,6 @@ Trace/Stream/Inventory objects and on-disk box directories for the processing
 tests -- again with no network and no real waveform data.
 """
 
-import threading
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -359,18 +357,13 @@ class FakeSpaceTrack:
 
     Every call is recorded in ``calls`` (its keyword arguments), so a test can
     assert how many history requests groundtrack actually sent. Pass ``""`` as
-    the text to simulate Space-Track answering with no TLE, ``raises`` to
-    simulate a failure before any answer arrives, ``delay`` (seconds) to hold
-    each call open, and ``gate`` (a ``threading.Event``) to hold each call open
-    until a test releases it, so concurrent callers overlap deterministically.
+    the text to simulate Space-Track answering with no TLE, and ``raises`` to
+    simulate a failure before any answer arrives.
     """
 
-    def __init__(self, tle_text, raises=None, delay=0.0, gate=None):
+    def __init__(self, tle_text, raises=None):
         self._tle_text = tle_text
         self._raises = raises
-        self._delay = delay
-        self._gate = gate
-        self._lock = threading.Lock()
         self.calls = []
 
     @property
@@ -378,12 +371,7 @@ class FakeSpaceTrack:
         return len(self.calls)
 
     def gp_history(self, **kwargs):
-        with self._lock:
-            self.calls.append(kwargs)
-        if self._gate is not None and not self._gate.wait(timeout=10):
-            raise AssertionError("FakeSpaceTrack gate was never released")
-        if self._delay:
-            time.sleep(self._delay)
+        self.calls.append(kwargs)
         if self._raises is not None:
             raise self._raises
         return self._tle_text

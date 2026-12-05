@@ -4,9 +4,7 @@ import json
 import operator
 import os
 import tempfile
-import time
 import warnings
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -92,7 +90,7 @@ def _normalize_norad_id(norad_id) -> int:
     """
     The NORAD catalog number as a plain positive int.
 
-    Every cache file name, record and lock is built from this value, so the
+    Every cache file name and record is built from this value, so the
     same object must always produce the same one: 56873, 56873.0 (pandas turns
     an ID column with gaps into floats), numpy integers and "56873" are all
     the same object. Without this, each spelling would get its own cache
@@ -379,75 +377,6 @@ def _atomic_write_text(path: Path, text: str) -> None:
             pass
 
 
-# How long a run waits for another run's TLE request on the same object, and
-# the age at which a lock file is reported as possibly left behind by a run
-# that crashed. A lock is never removed automatically: removing one that is
-# still in use would let a second request through.
-TLE_LOCK_WAIT_SECONDS = 60.0
-TLE_LOCK_STALE_SECONDS = 600.0
-_TLE_LOCK_POLL_SECONDS = 0.2
-
-
-@contextmanager
-def _object_lock(tle_dir: Path, norad_id: int, analysis_start_utc: datetime):
-    """
-    Hold ``norad{N}.lock`` while checking the cache and sending the request,
-    so two runs on the same object at once send one request between them.
-
-    Uses an exclusive file create, which works across threads and processes
-    on macOS, Linux and Windows without extra dependencies.
-    """
-    lock_path = tle_dir / f"norad{norad_id}.lock"
-    not_sent = (f"groundtrack has not sent a Space-Track request, because Space-Track "
-                f"allows one history request per object and another run may be sending it. ")
-    deadline = time.monotonic() + TLE_LOCK_WAIT_SECONDS
-    while True:
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except (FileExistsError, PermissionError) as exc:
-            # Windows reports a lock file that is being deleted as PermissionError.
-            # Any other PermissionError (e.g. a read-only cache folder) is real.
-            if isinstance(exc, PermissionError) and (os.name != "nt" or not lock_path.exists()):
-                raise
-            try:
-                age = time.time() - lock_path.stat().st_mtime
-            except (FileNotFoundError, PermissionError):
-                age = 0.0  # released (or being released) since our attempt
-            if age > TLE_LOCK_STALE_SECONDS:
-                raise TLEUnavailableError(
-                    f"The lock file {lock_path} is {age / 60:.0f} minutes old. Another run "
-                    f"may have stopped while requesting NORAD {norad_id} from Space-Track. "
-                    f"If no other groundtrack run is using this cache, delete the lock file "
-                    f"and run again. " + not_sent
-                    + _supply_hint(norad_id, analysis_start_utc, tle_dir)
-                ) from None
-            if time.monotonic() > deadline:
-                raise TLEUnavailableError(
-                    f"Waited {TLE_LOCK_WAIT_SECONDS:.0f} s for another run to finish its "
-                    f"Space-Track request for NORAD {norad_id} (lock file {lock_path}). "
-                    f"Run again once it has finished. " + not_sent
-                    + _supply_hint(norad_id, analysis_start_utc, tle_dir)
-                ) from None
-            time.sleep(_TLE_LOCK_POLL_SECONDS)
-            continue
-        # Created: from here on the lock file must not outlive this function,
-        # even if writing its note fails or the run is interrupted.
-        try:
-            try:
-                os.write(fd, (f"pid {os.getpid()} at "
-                              f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}\n").encode())
-            finally:
-                os.close(fd)
-        except BaseException:
-            lock_path.unlink(missing_ok=True)
-            raise
-        break
-    try:
-        yield
-    finally:
-        lock_path.unlink(missing_ok=True)
-
-
 def _append_request_record(record_path: Path, norad_id: int, entry: dict) -> None:
     """Add one request to the object's record (written atomically)."""
     record = {"schema": 1, "norad_id": int(norad_id), "requests": []}
@@ -606,15 +535,11 @@ def fetch_tle_best_before_cached(
         return cached
 
     # 2) Nothing cached: the object's one history request, cached and recorded.
-    # Under the object's lock, and checked again once it is held, because
-    # another run may have fetched the object while this one waited.
-    with _object_lock(tle_dir, norad_id, analysis_start_utc):
-        cached = _lookup_cached_tle(tle_dir, norad_id, analysis_start_utc, cache_path)
-        if cached is not None:
-            return cached
-        return _request_and_cache_tle(
-            st, norad_id, analysis_start_utc, lookback_days, tle_dir, cache_path
-        )
+    # Not safe for two runs on the same object at once; groundtrack is meant to
+    # run one job at a time per machine (see the Space-Track docs page).
+    return _request_and_cache_tle(
+        st, norad_id, analysis_start_utc, lookback_days, tle_dir, cache_path
+    )
 
 
 def build_satellite_from_tle(

@@ -8,9 +8,6 @@ TLE variants are synthesised from the committed Shenzhou-15 TLE (conftest).
 """
 
 import json
-import os
-import threading
-import time
 import warnings
 from datetime import datetime, timedelta, timezone
 
@@ -474,104 +471,6 @@ def test_interrupted_save_leaves_no_partial_file(tmp_path, monkeypatch, shenzhou
 
 
 # --------------------------------------------------------------------------- #
-# Per-object lock
-# --------------------------------------------------------------------------- #
-
-def test_two_threads_on_one_uncached_object_send_one_request(tmp_path, monkeypatch, shenzhou15_tle):
-    # Deterministic overlap: the first request is held open until the second
-    # thread is seen waiting on the lock (its first poll sleep), so the test
-    # cannot pass by the second thread simply arriving late.
-    from groundtrack import track
-
-    gate = threading.Event()
-    real_sleep = track.time.sleep
-
-    def sleep(seconds):
-        gate.set()
-        real_sleep(seconds)
-    monkeypatch.setattr(track.time, "sleep", sleep)
-    fake = FakeSpaceTrack("\n".join(shenzhou15_tle), gate=gate)
-    results, errors = [], []
-
-    def run():
-        try:
-            results.append(_fetch(fake, tmp_path))
-        except Exception as exc:  # surfaced below rather than lost in the thread
-            errors.append(exc)
-
-    threads = [threading.Thread(target=run) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
-    assert not errors
-    assert fake.n_requests == 1
-    assert len(results) == 2 and results[0] == results[1]
-    assert not (tmp_path / "tle" / f"norad{NORAD}.lock").exists()
-
-
-def test_cache_hit_never_creates_a_lock(tmp_path, monkeypatch, shenzhou15_tle):
-    from groundtrack import track
-
-    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
-
-    def no_lock(*args, **kwargs):
-        raise AssertionError("lock taken on a cache hit")
-    monkeypatch.setattr(track, "_object_lock", no_lock)
-
-    assert _fetch(_NoClient(), tmp_path)[:2] == shenzhou15_tle
-
-
-def test_lock_is_released_after_an_empty_answer(tmp_path):
-    with pytest.raises(TLEUnavailableError):
-        _fetch(FakeSpaceTrack(""), tmp_path)
-    assert not (tmp_path / "tle" / f"norad{NORAD}.lock").exists()
-
-
-def test_old_lock_is_reported_and_never_removed(tmp_path):
-    lock = tmp_path / "tle" / f"norad{NORAD}.lock"
-    lock.parent.mkdir(parents=True)
-    lock.write_text("pid 1\n", encoding="utf-8")
-    hour_ago = time.time() - 3600
-    os.utime(lock, (hour_ago, hour_ago))
-
-    with pytest.raises(TLEUnavailableError, match="delete the lock file") as err:
-        _fetch(_NoClient(), tmp_path)
-    assert lock.exists()
-    assert "one history request per object" in str(err.value)
-    assert groundtrack.track.SPACETRACK_DOCS_URL in str(err.value)
-
-
-def test_waiting_for_a_live_lock_times_out(tmp_path, monkeypatch):
-    from groundtrack import track
-
-    monkeypatch.setattr(track, "TLE_LOCK_WAIT_SECONDS", 0.3)
-    lock = tmp_path / "tle" / f"norad{NORAD}.lock"
-    lock.parent.mkdir(parents=True)
-    lock.write_text("pid 1\n", encoding="utf-8")
-
-    started = time.monotonic()
-    with pytest.raises(TLEUnavailableError, match="Waited") as err:
-        _fetch(_NoClient(), tmp_path)
-    assert time.monotonic() - started < 3.0      # gives up near the deadline
-    assert lock.exists()
-    assert groundtrack.track.SPACETRACK_DOCS_URL in str(err.value)
-
-
-def test_failed_lock_note_does_not_leave_the_lock_behind(tmp_path, monkeypatch):
-    from groundtrack import track
-
-    def full(*args, **kwargs):
-        raise OSError("disk full")
-    monkeypatch.setattr(track.os, "write", full)
-
-    with pytest.raises(OSError, match="disk full"):
-        _fetch(FakeSpaceTrack(""), tmp_path)
-    assert not (tmp_path / "tle" / f"norad{NORAD}.lock").exists()
-
-
-# --------------------------------------------------------------------------- #
 # Login only when a request is needed
 # --------------------------------------------------------------------------- #
 
@@ -811,71 +710,6 @@ def test_folder_sync_failure_does_not_fail_the_save(tmp_path, monkeypatch):
 
     assert target.read_text(encoding="utf-8") == "saved"
     assert len(calls) == 2
-
-
-def _patch_lock_open(monkeypatch, effects):
-    """Make the next opens of a .lock file raise the given exceptions in
-    turn; after that, and for every other file, os.open behaves normally."""
-    from groundtrack import track
-
-    real_open, pending = track.os.open, list(effects)
-
-    def fake_open(path, flags, *args, **kwargs):
-        if str(path).endswith(".lock") and pending:
-            raise pending.pop(0)
-        return real_open(path, flags, *args, **kwargs)
-    monkeypatch.setattr(track.os, "open", fake_open)
-
-
-def test_lock_released_between_attempt_and_check_is_retried(tmp_path, monkeypatch):
-    from groundtrack import track
-
-    # Another run's lock vanished between our failed create and our stat.
-    _patch_lock_open(monkeypatch, [FileExistsError()])
-    monkeypatch.setattr(track, "_TLE_LOCK_POLL_SECONDS", 0.0)
-
-    with track._object_lock(tmp_path, NORAD, T0):
-        assert (tmp_path / f"norad{NORAD}.lock").exists()
-    assert not (tmp_path / f"norad{NORAD}.lock").exists()
-
-
-def test_permission_error_on_posix_is_raised_not_retried(tmp_path, monkeypatch):
-    from groundtrack import track
-
-    monkeypatch.setattr(track.os, "name", "posix")
-    _patch_lock_open(monkeypatch, [PermissionError("read-only cache folder")])
-
-    with pytest.raises(PermissionError, match="read-only"):
-        with track._object_lock(tmp_path, NORAD, T0):
-            pass
-
-
-def test_windows_retries_a_lock_that_is_being_deleted(tmp_path, monkeypatch):
-    # Windows raises PermissionError while another process deletes its lock.
-    from groundtrack import track
-
-    lock = tmp_path / f"norad{NORAD}.lock"
-    lock.write_text("pid 1\n", encoding="utf-8")
-    monkeypatch.setattr(track.os, "name", "nt")
-    _patch_lock_open(monkeypatch, [PermissionError("being deleted")])
-    monkeypatch.setattr(track.time, "sleep", lambda s: lock.unlink(missing_ok=True))
-
-    with track._object_lock(tmp_path, NORAD, T0):
-        assert lock.exists()          # acquired on the retry
-    assert not lock.exists()
-
-
-def test_windows_permission_error_without_a_lock_is_raised(tmp_path, monkeypatch):
-    # No lock file exists, so the PermissionError is real (e.g. a read-only
-    # folder) and must not turn into a 60 s wait blamed on another run.
-    from groundtrack import track
-
-    monkeypatch.setattr(track.os, "name", "nt")
-    _patch_lock_open(monkeypatch, [PermissionError("access denied")])
-
-    with pytest.raises(PermissionError, match="access denied"):
-        with track._object_lock(tmp_path, NORAD, T0):
-            pass
 
 
 def test_request_record_keeps_earlier_entries(tmp_path):
