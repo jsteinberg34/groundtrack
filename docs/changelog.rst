@@ -1,6 +1,20 @@
 Changelog
 =========
 
+0.6.2 (2026-12-05)
+------------------
+
+- **groundtrack no longer repeats Space-Track history requests.** Space-Track allows one ``gp_history`` request per object for the object's lifetime and can suspend accounts that exceed its limits. The TLE cache was keyed by the request (``norad{N}_t0{start}_lb{days}d.tle``), so a new window start or lookback for an object already fetched missed the cache and sent another request; real caches showed objects fetched up to four times, each returning a TLE already on disk. The cache is now looked up by object: every cached TLE for the object is considered, and the newest one whose epoch (read from the TLE itself) is at or before the analysis start is used. A file saved for exactly the same window start and lookback still wins, so rerunning an analysis returns exactly the TLE it returned before.
+- Each request Space-Track answers is recorded in ``<cache_dir>/tle/norad{N}.json`` (query, UTC time, outcome, number of TLEs returned, file written, groundtrack version), whether the answer held a usable TLE or not. An object with cached TLEs or a record is never requested again. If no cached TLE fits the window, ``TLEUnavailableError`` (new, a subclass of ``RuntimeError``) is raised with the cached epochs and how to supply a TLE yourself: save its two lines as ``<cache_dir>/tle/norad{N}_manual.tle``.
+- NORAD IDs are normalised before use, so ``56873``, ``56873.0`` (what pandas makes of an ID column with gaps), numpy integers and ``"56873"`` share one cache entry instead of each sending its own request. IDs that are not whole numbers from 1 to 339999 (the largest a TLE can carry) are rejected before any request.
+- **Behaviour change:** when Space-Track answers with no usable TLE (none returned, or the newest one returned is invalid), or groundtrack cannot handle its answer, this is recorded (unless the cache folder itself cannot be written) and the object is not requested again; later runs raise ``TLEUnavailableError`` naming the earlier request. Failures before any answer (credentials, network, server errors) are not recorded, so a later run may retry.
+- **Behaviour change:** cached TLEs are now validated (checksums and catalog number). A cache file with no readable TLE, which earlier versions silently replaced with a new request, now raises ``TLEUnavailableError`` naming the file, as do files with a wrong checksum or another object's TLE, which earlier versions used as they were.
+- groundtrack logs in to Space-Track only when a request is actually needed, so runs served from the cache need no credentials.
+- Cache files are written atomically, so an interrupted run never leaves a partial file. Run one groundtrack job at a time per machine: two runs on the same object at once could both request it, and two runs at once can also exceed a provider's concurrency limit, which is per run.
+- When groundtrack creates a new TLE cache folder it emits ``TLECacheNotice`` (new, a ``UserWarning``): the folder is the only record of which objects have used their request, so the same ``cache_dir`` should be reused for every run and environment.
+- Existing cache folders are read as they are, with no migration; nothing in them is renamed, rewritten or deleted. ``fetch_tle_best_before_cached`` keeps its signature and return value, and the returned path still holds exactly the returned TLE.
+- New documentation page, :doc:`spacetrack`, with a README section: Space-Track's limits, exactly which requests groundtrack sends, what it cannot protect against, and how to supply TLEs yourself. Corrected the ``track`` API page, which described caching behaviour groundtrack did not have.
+
 0.6.1 (2026-12-04)
 ------------------
 

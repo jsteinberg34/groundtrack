@@ -8,7 +8,7 @@ Trace/Stream/Inventory objects and on-disk box directories for the processing
 tests -- again with no network and no real waveform data.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -353,10 +353,89 @@ class FakeMassDownloader:
 
 class FakeSpaceTrack:
     """Stand-in for ``SpaceTrackClient``. ``gp_history`` returns canned TLE
-    text (a multi-line string)."""
+    text (a multi-line string).
 
-    def __init__(self, tle_text):
+    Every call is recorded in ``calls`` (its keyword arguments), so a test can
+    assert how many history requests groundtrack actually sent. Pass ``""`` as
+    the text to simulate Space-Track answering with no TLE, and ``raises`` to
+    simulate a failure before any answer arrives.
+    """
+
+    def __init__(self, tle_text, raises=None):
         self._tle_text = tle_text
+        self._raises = raises
+        self.calls = []
+
+    @property
+    def n_requests(self):
+        return len(self.calls)
 
     def gp_history(self, **kwargs):
+        self.calls.append(kwargs)
+        if self._raises is not None:
+            raise self._raises
         return self._tle_text
+
+
+# --------------------------------------------------------------------------- #
+# Synthetic TLE variants
+#
+# Built from the committed Shenzhou-15 TLE by editing single fields, so the
+# tests never need further real Space-Track data. Checksums are recomputed so
+# every variant is a valid TLE unless a test asks for a broken one.
+# --------------------------------------------------------------------------- #
+
+def tle_checksum(line):
+    """Standard TLE checksum: digits summed, each '-' counts 1, modulo 10,
+    over the first 68 characters."""
+    total = 0
+    for ch in line[:68]:
+        if ch.isdigit():
+            total += int(ch)
+        elif ch == "-":
+            total += 1
+    return total % 10
+
+
+def _with_checksum(line):
+    return line[:68] + str(tle_checksum(line))
+
+
+def make_tle_variant(line1, line2, epoch=None, catalog=None, bad_checksum=False):
+    """
+    Return ``(line1, line2)`` with the epoch and/or catalog number replaced.
+
+    ``epoch`` is a UTC datetime written into line 1 (YYDDD.DDDDDDDD). The field
+    holds 1e-8 day (about 0.86 ms), so the written epoch can differ from the
+    requested one by up to half that: for a test at an exact boundary, read the
+    epoch back from the line instead of assuming it. ``catalog`` is the
+    5-character catalog field (e.g. ``"56874"`` or the Alpha-5 form ``"A0058"``)
+    written into both lines. With ``bad_checksum`` the line-1 checksum digit is
+    made wrong on purpose.
+    """
+    if epoch is not None:
+        epoch = epoch.astimezone(timezone.utc)
+        start_of_year = datetime(epoch.year, 1, 1, tzinfo=timezone.utc)
+        day = round((epoch - start_of_year).total_seconds() / 86400.0 + 1.0, 8)
+        days_in_year = (datetime(epoch.year + 1, 1, 1, tzinfo=timezone.utc) - start_of_year).days
+        assert 1.0 <= day < days_in_year + 1, f"epoch {epoch} rounds outside its year"
+        field = f"{epoch.year % 100:02d}{day:012.8f}"
+        line1 = line1[:18] + field + line1[32:]
+    if catalog is not None:
+        assert len(catalog) == 5, f"catalog field must be 5 characters, got {catalog!r}"
+        line1 = line1[:2] + catalog + line1[7:]
+        line2 = line2[:2] + catalog + line2[7:]
+    line1, line2 = _with_checksum(line1), _with_checksum(line2)
+    if bad_checksum:
+        line1 = line1[:68] + str((int(line1[68]) + 1) % 10)
+    return line1, line2
+
+
+def write_legacy_cache_file(cache_dir, norad_id, analysis_start_utc, lookback_days, line1, line2):
+    """Write a TLE file the way groundtrack 0.6.x named it:
+    ``<cache_dir>/tle/norad{N}_t0{YYYYMMDDTHHMMSSZ}_lb{D}d.tle``."""
+    t = analysis_start_utc.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = Path(cache_dir) / "tle" / f"norad{norad_id}_t0{t}_lb{lookback_days}d.tle"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{line1}\n{line2}\n", encoding="utf-8")
+    return path

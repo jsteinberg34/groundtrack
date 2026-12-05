@@ -1,15 +1,35 @@
 from __future__ import annotations
 
+import json
+import operator
 import os
+import tempfile
+import warnings
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from skyfield.api import EarthSatellite, load, wgs84
 from spacetrack import SpaceTrackClient
 
 from .types import TrackPoint
-from .io import get_tle_cache_path, write_json
+from .io import get_tle_cache_dir, get_tle_cache_path, write_json
+from .exceptions import TLECacheNotice, TLEUnavailableError
+
+
+# Space-Track's published limits that this module is written around (last
+# checked 2026-12-04, https://www.space-track.org/documentation, "API Use
+# Guidelines"):
+#   - gp_history: one request per object for the object's lifetime. "Once you
+#     download an object's history, you need to store it on your own servers;
+#     do not download it again."
+#   - under 30 requests per minute and 300 per hour; accounts that exceed the
+#     limits may be suspended, repeat offenders permanently.
+# The TLE cache below is how groundtrack keeps to the first rule. The same
+# limits are explained for users in docs/spacetrack.rst; update both together.
+SPACETRACK_DOCS_URL = "https://groundtrack.readthedocs.io/en/latest/spacetrack.html"
 
 
 def load_spacetrack_client(username: str | None = None, password: str | None = None) -> SpaceTrackClient:
@@ -36,6 +56,71 @@ def load_spacetrack_client(username: str | None = None, password: str | None = N
         )
 
     return SpaceTrackClient(identity=username, password=password)
+
+
+class _LazySpaceTrackClient:
+    """
+    Stands in for a SpaceTrackClient and creates the real one (a login) only
+    when a request is actually sent. A run served from the TLE cache then needs
+    no credentials and never logs in.
+    """
+
+    def __init__(self, username: str | None, password: str | None):
+        self._username = username
+        self._password = password
+        self._client = None
+
+    def __getattr__(self, name):
+        # Only reached for attributes not set in __init__, i.e. client methods.
+        # Private and special names never log in: copy, pickle and introspection
+        # probe those, sometimes before __init__ has run.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        client = self.__dict__.get("_client")
+        if client is None:
+            client = load_spacetrack_client(username=self._username, password=self._password)
+            self.__dict__["_client"] = client
+        return getattr(client, name)
+
+
+def _normalize_norad_id(norad_id) -> int:
+    """
+    The NORAD catalog number as a plain positive int.
+
+    Every cache file name and record is built from this value, so the
+    same object must always produce the same one: 56873, 56873.0 (pandas turns
+    an ID column with gaps into floats), numpy integers and "56873" are all
+    the same object. Without this, each spelling would get its own cache
+    entry and its own Space-Track request.
+    """
+    if isinstance(norad_id, (bool, np.bool_, bytes, bytearray)):
+        raise TypeError(f"NORAD ID must be a number or digit string, got {norad_id!r}")
+    if isinstance(norad_id, str):
+        text = norad_id.strip()
+        if not (text.isascii() and text.isdigit()):
+            raise ValueError(f"NORAD ID must be a positive integer, got {norad_id!r}")
+        value = int(text)
+    else:
+        try:
+            value = operator.index(norad_id)
+        except TypeError:
+            # Exact, so 56873.0 passes but a Decimal a hair off a whole number,
+            # nan and inf do not.
+            try:
+                exact = Fraction(norad_id)
+            except (TypeError, ValueError, OverflowError):
+                raise TypeError(
+                    f"NORAD ID must be a number or digit string, got {norad_id!r}"
+                ) from None
+            if exact.denominator != 1:
+                raise ValueError(f"NORAD ID must be a whole number, got {norad_id!r}")
+            value = int(exact)
+    if not 0 < value <= _MAX_NORAD_ID:
+        raise ValueError(
+            f"NORAD ID must be between 1 and {_MAX_NORAD_ID} (the largest a TLE can "
+            f"carry), got {norad_id!r}"
+        )
+    return value
 
 
 def _cache_key(norad_id: int, analysis_start_utc: datetime, lookback_days: int) -> str:
@@ -79,51 +164,233 @@ def _parse_first_tle_pair(tle_text: str):
     return None, None
 
 
-def fetch_tle_best_before_cached(
-    st: SpaceTrackClient,
-    norad_id: int,
-    analysis_start_utc: datetime,
-    base_cache_dir: str | Path,
-    lookback_days: int = 30,
-):
-    """
-    Return the most recent TLE whose epoch is <= analysis_start_utc.
+# Alpha-5 letters for catalog numbers above 99999 (I and O are skipped so they
+# are not confused with 1 and 0): "A0058" is 100058, "Z9999" is 339999.
+_ALPHA5 = {c: 10 + i for i, c in enumerate("ABCDEFGHJKLMNPQRSTUVWXYZ")}
+_MAX_NORAD_ID = 339999
 
-    Workflow:
-        1. Check cache first
-        2. If not cached, query Space-Track gp_history
-        3. Take the first valid TLE pair
-        4. Save it to cache
-        5. Return the pair
 
-    Why this exists:
-    ----------------
-    This is one of the most important pieces of the whole front end:
-        - we want the best TLE right before our analysis window
-        - we want to avoid repeated API requests
-        - we want this logic to be reusable in the library
+def _tle_checksum_ok(line: str) -> bool:
+    """Check the TLE checksum: digits summed, each '-' counts 1, mod 10, over
+    the first 68 characters, against the digit in column 69."""
+    digits = "0123456789"
+    if len(line) < 69 or line[68] not in digits:
+        return False
+    total = sum(int(c) if c in digits else (1 if c == "-" else 0) for c in line[:68])
+    return total % 10 == int(line[68])
+
+
+def _tle_catalog_number(line: str) -> int:
+    """Catalog number from columns 3-7 of either TLE line, Alpha-5 aware."""
+    field = line[2:7]
+    if field[0] in _ALPHA5:
+        return _ALPHA5[field[0]] * 10000 + int(field[1:])
+    return int(field)
+
+
+def _tle_epoch_utc(line1: str) -> datetime:
+    """Epoch from TLE line 1 (YYDDD.DDDDDDDD; years 57-99 are 19xx)."""
+    yy = int(line1[18:20])
+    year = 1900 + yy if yy >= 57 else 2000 + yy
+    day = float(line1[20:32])
+    return datetime(year, 1, 1, tzinfo=timezone.utc) + timedelta(days=day - 1)
+
+
+def _validate_tle(line1: str | None, line2: str | None, norad_id: int) -> str | None:
+    """Return None if the pair is a valid TLE for ``norad_id``, else a reason."""
+    if not (line1 and line2):
+        return "no TLE pair found"
+    if not (line1.isascii() and line2.isascii()):
+        return "TLE contains non-ASCII characters"
+    if not (_tle_checksum_ok(line1) and _tle_checksum_ok(line2)):
+        return "TLE checksum is wrong"
+    try:
+        numbers = (_tle_catalog_number(line1), _tle_catalog_number(line2))
+        day = float(line1[20:32])
+        if not 1.0 <= day < 367.0:
+            raise ValueError(f"epoch day {day} out of range")
+        _tle_epoch_utc(line1)
+    except (ValueError, IndexError, OverflowError):
+        return "TLE fields cannot be read"
+    if numbers[0] != numbers[1]:
+        return f"TLE lines 1 and 2 carry different catalog numbers ({numbers[0]}, {numbers[1]})"
+    if numbers[0] != int(norad_id):
+        return f"TLE is for catalog number {numbers[0]}, not {norad_id}"
+    return None
+
+
+def _supply_hint(norad_id: int, tle_dir: Path) -> str:
+    """The part of every TLE error that tells the user what they can do."""
+    return (f"To use a TLE you obtained yourself, for example by looking up NORAD ID "
+            f"{norad_id} on space-track.org, save its two lines as "
+            f"{tle_dir / f'norad{norad_id}_manual.tle'}. See {SPACETRACK_DOCS_URL}")
+
+
+def _read_cached_tles(tle_dir: Path, norad_id: int):
     """
-    if analysis_start_utc.tzinfo is None:
-        analysis_start_utc = analysis_start_utc.replace(tzinfo=timezone.utc)
+    Every cached TLE for one object, whatever window or lookback it was saved
+    under, as (path, line1, line2, epoch) sorted by file name.
+
+    A file that is not a valid TLE for this object raises instead of being
+    skipped: repairing it with a new request would spend the object's one
+    Space-Track history request.
+    """
+    entries = []
+    for path in sorted(tle_dir.glob(f"norad{norad_id}_*.tle")):
+        l1, l2 = _parse_first_tle_pair(path.read_text(encoding="utf-8", errors="replace"))
+        problem = _validate_tle(l1, l2, norad_id)
+        if problem:
+            raise TLEUnavailableError(
+                f"The cached TLE file {path} cannot be used ({problem}). groundtrack will "
+                f"not replace it with a new Space-Track request, because Space-Track allows "
+                f"one history request per object. Fix or remove that file. "
+                + _supply_hint(norad_id, tle_dir)
+            )
+        entries.append((path, l1, l2, _tle_epoch_utc(l1)))
+    return entries
+
+
+def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetime,
+                       exact_path: Path):
+    """
+    Serve a TLE from the cache by object, or return None if the object has
+    nothing cached. Raises if the object has cached TLEs but none usable.
+
+    1. A valid file for the exact request (same start and lookback) wins, so a
+       rerun returns exactly what earlier versions returned.
+    2. Otherwise the newest TLE epoch at or before the window start, across all
+       of the object's files. Equal epochs resolve to the first file by name.
+    """
+    # Fast path for a rerun: the exact file wins anyway, so read only it rather
+    # than scanning the whole cache folder (one stat instead of a directory scan).
+    if exact_path.is_file():
+        l1, l2 = _parse_first_tle_pair(exact_path.read_text(encoding="utf-8", errors="replace"))
+        if _validate_tle(l1, l2, norad_id) is None:
+            return l1, l2, exact_path
+        # Damaged: fall through, so the full scan below raises naming it.
+
+    entries = _read_cached_tles(tle_dir, norad_id)
+
+    usable = [e for e in entries if e[3] <= analysis_start_utc]
+    if usable:
+        best = max(e[3] for e in usable)
+        path, l1, l2, _ = next(e for e in usable if e[3] == best)
+        return l1, l2, path
+
+    hint = _supply_hint(norad_id, tle_dir)
+    if entries:
+        epochs = ", ".join(sorted({e[3].strftime("%Y-%m-%dT%H:%M:%SZ") for e in entries}))
+        raise TLEUnavailableError(
+            f"NORAD {norad_id} already has cached TLEs (epochs {epochs}), but none is at or "
+            f"before the analysis start {analysis_start_utc:%Y-%m-%dT%H:%M:%SZ}. groundtrack "
+            f"will not request it from Space-Track again, because Space-Track allows one "
+            f"history request per object. " + hint
+        )
+
+    record_path = _record_path(tle_dir, norad_id)
+    record = _read_record(record_path, norad_id)
+    if record is None:
+        return None
+
+    # The object used its request but no TLE file of it is left.
+    last = record["requests"][-1]
+    when = last.get("requested_utc", "an earlier run")
+    if last.get("outcome") == "ok":
+        reason = (f"its TLE file {tle_dir / str(last.get('file'))} is missing. Restore it from "
+                  f"a backup, or supply a TLE yourself.")
+    elif last.get("outcome") == "error":
+        reason = (f"handling Space-Track's answer failed ({last.get('error', 'unknown error')}), "
+                  f"so no TLE was saved.")
     else:
-        analysis_start_utc = analysis_start_utc.astimezone(timezone.utc)
-
-    cache_path = get_tle_cache_path(
-        base_cache_dir,
-        _cache_key(norad_id, analysis_start_utc, lookback_days),
+        reason = "Space-Track answered with no usable TLE."
+    raise TLEUnavailableError(
+        f"NORAD {norad_id} was already requested from Space-Track on {when} (recorded in "
+        f"{record_path}), and {reason} groundtrack will not ask again, because Space-Track "
+        f"allows one history request per object. " + hint
     )
 
-    # 1) Cache hit
-    if cache_path.exists():
-        cached = cache_path.read_text(encoding="utf-8")
-        l1, l2 = _parse_first_tle_pair(cached)
 
-        if l1 and l2:
-            return l1, l2, cache_path
+def _record_path(tle_dir: Path, norad_id: int) -> Path:
+    return tle_dir / f"norad{norad_id}.json"
 
-        # If the cache file exists but is bad/corrupted, fall through and re-fetch.
 
-    # 2) Query historical TLEs
+def _read_record(record_path: Path, norad_id: int):
+    """The object's request record, None if there is none. A damaged record
+    raises: without it groundtrack cannot tell whether the request was used."""
+    if not record_path.exists():
+        return None
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        requests = record.get("requests") if isinstance(record, dict) else None
+        if not (isinstance(requests, list) and requests
+                and all(isinstance(r, dict) for r in requests)):
+            raise ValueError("not a groundtrack request record")
+    except ValueError as exc:
+        raise TLEUnavailableError(
+            f"The request record {record_path} cannot be read ({exc}). Without it groundtrack "
+            f"cannot tell whether NORAD {norad_id} was already requested, and Space-Track "
+            f"allows one history request per object, so it will not send one. Fix or remove "
+            f"that file. "
+            + _supply_hint(norad_id, record_path.parent)
+        ) from exc
+    return record
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """
+    Write ``text`` to ``path`` so that the file is either complete or absent.
+
+    A half-written TLE file or record would later count as damaged and block
+    the object (a damaged file is never repaired with a new request), so the
+    text goes to a temporary file in the same folder that is then moved into
+    place in one step. The temporary name starts with a dot and never matches
+    the cache's ``norad{N}_*.tle`` lookup.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".tmp-{path.name}-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    # Make the rename itself durable, so a power cut cannot undo a save that
+    # already returned. Folders cannot be opened this way on Windows, and some
+    # file systems refuse; the file contents are already synced either way.
+    if os.name == "posix":
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _append_request_record(record_path: Path, norad_id: int, entry: dict) -> None:
+    """Add one request to the object's record (written atomically)."""
+    record = {"schema": 1, "norad_id": int(norad_id), "requests": []}
+    if record_path.exists():
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["requests"].append(entry)
+    _atomic_write_text(record_path, json.dumps(record, indent=2) + "\n")
+
+
+def _request_and_cache_tle(st, norad_id: int, analysis_start_utc: datetime,
+                           lookback_days: int, tle_dir: Path, cache_path: Path):
+    """
+    Send the object's one gp_history request, cache the TLE, record the request.
+
+    If Space-Track answers with no usable TLE, that is recorded too and raises,
+    so the request is never sent again. If the call fails before any answer
+    (login, network or server error), the exception propagates and nothing is
+    written: no request was used, so a later run may try again.
+    """
+    from . import __version__
+
     start_dt = analysis_start_utc - timedelta(days=lookback_days)
     start = start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     end = analysis_start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -136,14 +403,136 @@ def fetch_tle_best_before_cached(
         format="tle",
     )
 
-    l1, l2 = _parse_first_tle_pair(tle_text)
-    if not (l1 and l2):
-        raise RuntimeError(f"No TLE returned for NORAD {norad_id} in {start} -- {end}")
+    # From here on Space-Track has answered, so the request is used whatever
+    # happens next. If handling the answer fails unexpectedly, record that
+    # before re-raising, so the next run does not request the object again.
+    record_path = _record_path(tle_dir, norad_id)
+    entry = {
+        "class": "gp_history",
+        "epoch_range": f"{start}--{end}",
+        "limit": 10,
+        "requested_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "groundtrack_version": __version__,
+    }
+    recorded = False
+    try:
+        if isinstance(tle_text, bytes):
+            tle_text = tle_text.decode("utf-8", errors="replace")
+        elif tle_text is None:
+            tle_text = ""
+        elif not isinstance(tle_text, str):
+            tle_text = str(tle_text)
 
-    # 3) Cache it
-    cache_path.write_text(l1 + "\n" + l2 + "\n", encoding="utf-8")
+        lines = [ln.strip() for ln in tle_text.splitlines() if ln.strip()]
+        entry["tles_returned"] = sum(
+            1 for a, b in zip(lines, lines[1:]) if a.startswith("1 ") and b.startswith("2 ")
+        )
+
+        l1, l2 = _parse_first_tle_pair(tle_text)
+        problem = _validate_tle(l1, l2, norad_id)
+        if problem:
+            entry.update(outcome="empty" if l1 is None else "invalid",
+                         response_chars=len(tle_text), file=None)
+            recorded = True
+            _append_request_record(record_path, norad_id, entry)
+            raise TLEUnavailableError(
+                f"Space-Track answered the history request for NORAD {norad_id} ({start} to "
+                f"{end}) with no usable TLE ({problem}). This is recorded in {record_path}, and "
+                f"groundtrack will not ask again, because Space-Track allows one history request "
+                f"per object. " + _supply_hint(norad_id, tle_dir)
+            )
+
+        # TLE first, record second: if the process stops in between, the TLE
+        # file alone already marks the object as requested.
+        _atomic_write_text(cache_path, l1 + "\n" + l2 + "\n")
+        entry.update(outcome="ok", file=cache_path.name)
+        recorded = True
+        _append_request_record(record_path, norad_id, entry)
+    except BaseException as exc:
+        # If the TLE file already landed, it marks the object by itself and
+        # an "error" record would misdescribe what happened.
+        if not recorded and not cache_path.exists():
+            entry.update(outcome="error", error=f"{type(exc).__name__}: {exc}"[:300], file=None)
+            try:
+                _append_request_record(record_path, norad_id, entry)
+            except Exception:
+                pass  # the original error matters more; a TLE file may still mark the object
+        raise
 
     return l1, l2, cache_path
+
+
+def fetch_tle_best_before_cached(
+    st: SpaceTrackClient,
+    norad_id: int,
+    analysis_start_utc: datetime,
+    base_cache_dir: str | Path,
+    lookback_days: int = 30,
+):
+    """
+    Return a TLE for the object whose epoch is <= analysis_start_utc: the one
+    cached for this exact start and lookback if present, otherwise the newest
+    such TLE in the cache, otherwise one freshly requested from Space-Track.
+
+    Workflow:
+        1. Look in the cache for any TLE of this object, whatever window or
+           lookback it was saved under
+        2. Only if the object has nothing cached, query Space-Track gp_history
+        3. Take the first valid TLE pair
+        4. Save it to cache
+        5. Return the pair
+
+    Returns ``(line1, line2, cache_path)``, where ``cache_path`` is a file
+    whose TLE is the one returned.
+
+    Space-Track allows one gp_history request per object for its lifetime,
+    so once an object has anything in the cache this never queries it again;
+    see ``SPACETRACK_DOCS_URL``. Raises ``TLEUnavailableError`` when that rule
+    leaves no usable TLE.
+
+    Why this exists:
+    ----------------
+    This is one of the most important pieces of the whole front end:
+        - we want the best TLE right before our analysis window
+        - we must not repeat Space-Track history requests
+        - we want this logic to be reusable in the library
+    """
+    norad_id = _normalize_norad_id(norad_id)
+    if analysis_start_utc.tzinfo is None:
+        analysis_start_utc = analysis_start_utc.replace(tzinfo=timezone.utc)
+    else:
+        analysis_start_utc = analysis_start_utc.astimezone(timezone.utc)
+
+    is_new_cache = not (Path(base_cache_dir) / "tle").is_dir()
+    tle_dir = get_tle_cache_dir(base_cache_dir)
+    if is_new_cache:
+        # A new folder knows nothing about earlier requests, so a typo or a
+        # fresh path is the easiest way to repeat one. Say so when it happens.
+        warnings.warn(
+            TLECacheNotice(
+                f"Created a new TLE cache at {tle_dir}. groundtrack records there which "
+                f"objects have used their one Space-Track history request. Reuse this "
+                f"cache_dir for every run and environment, and do not delete it, or the "
+                f"same objects can be requested again. See {SPACETRACK_DOCS_URL}"
+            ),
+            stacklevel=2,
+        )
+    cache_path = get_tle_cache_path(
+        base_cache_dir,
+        _cache_key(norad_id, analysis_start_utc, lookback_days),
+    )
+
+    # 1) Cache hit for this object, from any earlier request
+    cached = _lookup_cached_tle(tle_dir, norad_id, analysis_start_utc, cache_path)
+    if cached is not None:
+        return cached
+
+    # 2) Nothing cached: the object's one history request, cached and recorded.
+    # Not safe for two runs on the same object at once; groundtrack is meant to
+    # run one job at a time per machine (see the Space-Track docs page).
+    return _request_and_cache_tle(
+        st, norad_id, analysis_start_utc, lookback_days, tle_dir, cache_path
+    )
 
 
 def build_satellite_from_tle(
@@ -288,7 +677,10 @@ def build_track_from_norad(
     This is the real replacement for the notebook front half. It gives the
     library a clean way to start from a NORAD ID and analysis window.
     """
-    st = load_spacetrack_client(username=username, password=password)
+    norad_id = _normalize_norad_id(norad_id)
+
+    # Logs in only if the TLE has to be requested; cached runs need no credentials.
+    st = _LazySpaceTrackClient(username=username, password=password)
 
     line1, line2, cache_path = fetch_tle_best_before_cached(
         st=st,

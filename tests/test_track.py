@@ -23,6 +23,7 @@ from groundtrack.track import (
     fetch_tle_best_before_cached,
     build_track_from_norad,
     load_spacetrack_client,
+    TLEUnavailableError,
 )
 from groundtrack.types import TrackPoint
 
@@ -187,14 +188,16 @@ def test_cache_hit_returns_pair_without_using_client(tmp_path, shenzhou15_tle):
     assert returned_path == cache_path  # proves the early-return branch was taken
 
 
-def test_corrupt_cache_falls_through_to_client(tmp_path):
+def test_corrupt_cache_raises_without_using_client(tmp_path):
     t = datetime(2024, 4, 2, 8, 40, 0, tzinfo=timezone.utc)
     from groundtrack.io import get_tle_cache_path
     cache_path = get_tle_cache_path(tmp_path, _cache_key(56873, t, 7))
     cache_path.write_text("garbage, not a tle\n", encoding="utf-8")
 
-    # Falls past the early return and tries to use the client -> sentinel raises.
-    with pytest.raises(AssertionError):
+    # Repairing the file with a new request would spend the object's one
+    # Space-Track history request, so it raises and names the file instead.
+    # The sentinel would raise AssertionError if the client were touched.
+    with pytest.raises(TLEUnavailableError, match=cache_path.name):
         fetch_tle_best_before_cached(
             _SentinelClient(), 56873, t, tmp_path, lookback_days=7
         )
