@@ -18,6 +18,7 @@ from spacetrack import SpaceTrackClient
 
 from .types import TrackPoint
 from .io import get_tle_cache_dir, get_tle_cache_path, write_json
+from .exceptions import TLECacheNotice, TLEUnavailableError  # noqa: F401 (re-exported)
 
 
 # Space-Track's published limits that this module is written around (last
@@ -33,26 +34,6 @@ from .io import get_tle_cache_dir, get_tle_cache_path, write_json
 # The TLE cache below is how groundtrack keeps to the first rule. The same
 # limits are explained for users in docs/spacetrack.rst; update both together.
 SPACETRACK_DOCS_URL = "https://groundtrack.readthedocs.io/en/latest/spacetrack.html"
-
-
-class TLEUnavailableError(RuntimeError):
-    """
-    Raised when groundtrack cannot provide a TLE without sending a Space-Track
-    request it must not send: the object already used its one history request,
-    or a cached file for it is damaged.
-
-    Subclasses RuntimeError, which earlier versions raised when Space-Track
-    returned no TLE, so existing ``except RuntimeError`` handlers still work.
-    """
-
-
-class TLECacheNotice(UserWarning):
-    """
-    Emitted once when groundtrack creates a new TLE cache folder, as a reminder
-    that the folder is the record of which objects have used their one
-    Space-Track history request. Filter it with the ``warnings`` module if the
-    new folder is intended.
-    """
 
 
 def load_spacetrack_client(username: str | None = None, password: str | None = None) -> SpaceTrackClient:

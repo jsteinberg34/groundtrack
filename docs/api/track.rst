@@ -11,3 +11,9 @@ TLEs are cached to disk by object, because Space-Track allows one historical TLE
    :members:
    :undoc-members:
    :show-inheritance:
+
+.. autoclass:: groundtrack.exceptions.TLEUnavailableError
+   :show-inheritance:
+
+.. autoclass:: groundtrack.exceptions.TLECacheNotice
+   :show-inheritance:
