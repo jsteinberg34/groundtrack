@@ -8,8 +8,10 @@ import time
 import warnings
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from skyfield.api import EarthSatellite, load, wgs84
 from spacetrack import SpaceTrackClient
@@ -115,8 +117,8 @@ def _normalize_norad_id(norad_id) -> int:
     the same object. Without this, each spelling would get its own cache
     entry and its own Space-Track request.
     """
-    if isinstance(norad_id, bool):
-        raise TypeError(f"NORAD ID must be an integer, got {norad_id!r}")
+    if isinstance(norad_id, (bool, np.bool_, bytes, bytearray)):
+        raise TypeError(f"NORAD ID must be a number or digit string, got {norad_id!r}")
     if isinstance(norad_id, str):
         text = norad_id.strip()
         if not (text.isascii() and text.isdigit()):
@@ -126,14 +128,22 @@ def _normalize_norad_id(norad_id) -> int:
         try:
             value = operator.index(norad_id)
         except TypeError:
-            number = float(norad_id)
-            if not number.is_integer():
-                raise ValueError(
-                    f"NORAD ID must be a whole number, got {norad_id!r}"
+            # Exact, so 56873.0 passes but a Decimal a hair off a whole number,
+            # nan and inf do not.
+            try:
+                exact = Fraction(norad_id)
+            except (TypeError, ValueError, OverflowError):
+                raise TypeError(
+                    f"NORAD ID must be a number or digit string, got {norad_id!r}"
                 ) from None
-            value = int(number)
-    if value <= 0:
-        raise ValueError(f"NORAD ID must be a positive integer, got {norad_id!r}")
+            if exact.denominator != 1:
+                raise ValueError(f"NORAD ID must be a whole number, got {norad_id!r}")
+            value = int(exact)
+    if not 0 < value <= _MAX_NORAD_ID:
+        raise ValueError(
+            f"NORAD ID must be between 1 and {_MAX_NORAD_ID} (the largest a TLE can "
+            f"carry), got {norad_id!r}"
+        )
     return value
 
 
@@ -181,6 +191,7 @@ def _parse_first_tle_pair(tle_text: str):
 # Alpha-5 letters for catalog numbers above 99999 (I and O are skipped so they
 # are not confused with 1 and 0): "A0058" is 100058, "Z9999" is 339999.
 _ALPHA5 = {c: 10 + i for i, c in enumerate("ABCDEFGHJKLMNPQRSTUVWXYZ")}
+_MAX_NORAD_ID = 339999
 
 
 def _tle_checksum_ok(line: str) -> bool:
@@ -410,7 +421,8 @@ def _object_lock(tle_dir: Path, norad_id: int, analysis_start_utc: datetime):
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except (FileExistsError, PermissionError) as exc:
             # Windows reports a lock file that is being deleted as PermissionError.
-            if isinstance(exc, PermissionError) and os.name != "nt":
+            # Any other PermissionError (e.g. a read-only cache folder) is real.
+            if isinstance(exc, PermissionError) and (os.name != "nt" or not lock_path.exists()):
                 raise
             try:
                 age = time.time() - lock_path.stat().st_mtime
@@ -530,7 +542,9 @@ def _request_and_cache_tle(st, norad_id: int, analysis_start_utc: datetime,
         recorded = True
         _append_request_record(record_path, norad_id, entry)
     except BaseException as exc:
-        if not recorded:
+        # If the TLE file already landed, it marks the object by itself and
+        # an "error" record would misdescribe what happened.
+        if not recorded and not cache_path.exists():
             entry.update(outcome="error", error=f"{type(exc).__name__}: {exc}"[:300], file=None)
             try:
                 _append_request_record(record_path, norad_id, entry)

@@ -146,10 +146,26 @@ def test_every_spelling_of_one_norad_id_shares_one_request(tmp_path, shenzhou15_
     ]
 
 
-@pytest.mark.parametrize("bad", [56873.5, float("nan"), True, 0, -5, "A0058", "56873x"])
+@pytest.mark.parametrize("bad", [
+    56873.5, float("nan"), float("inf"), True, 0, -5, "A0058", "56873x",
+    "np_true", b"56873", "decimal_hair", 340000, 1e20,
+])
 def test_invalid_norad_ids_are_rejected_before_any_request(tmp_path, bad):
+    from decimal import Decimal
+
+    import numpy as np
+
+    bad = {"np_true": np.True_, "decimal_hair": Decimal("56873.0000000000000001")}.get(bad, bad)
     with pytest.raises((TypeError, ValueError)):
         fetch_tle_best_before_cached(_NoClient(), bad, T0, tmp_path, lookback_days=7)
+    assert not (tmp_path / "tle").exists() or not list((tmp_path / "tle").iterdir())
+
+
+def test_largest_alpha5_norad_id_is_accepted(tmp_path, shenzhou15_tle):
+    tle = make_tle_variant(*shenzhou15_tle, catalog="Z9999")
+    write_legacy_cache_file(tmp_path, 339999, T0, 7, *tle)
+
+    assert _fetch(_NoClient(), tmp_path, norad=339999)[:2] == tle
 
 
 def test_tle_exactly_at_the_window_start_is_used(tmp_path, shenzhou15_tle):
@@ -325,6 +341,31 @@ def test_interrupted_real_save_leaves_no_partial_file(tmp_path, monkeypatch, she
         # Interrupted before anything landed: recorded as an error, not retried.
         with pytest.raises(TLEUnavailableError):
             _fetch(_NoClient(), tmp_path)
+    assert fake.n_requests == 1
+
+
+def test_interrupt_after_the_tle_landed_does_not_record_an_error(tmp_path, monkeypatch, shenzhou15_tle):
+    # Ctrl-C during the folder sync that follows the TLE file's move into
+    # place: the TLE is saved, so no misleading "error" record is written and
+    # the next run is served from the file.
+    from groundtrack import track
+
+    real_fsync, calls = track.os.fsync, []
+
+    def fsync(fd):
+        calls.append(fd)
+        if len(calls) == 2:          # 1: the TLE temp file, 2: its folder
+            raise KeyboardInterrupt
+        return real_fsync(fd)
+    monkeypatch.setattr(track.os, "fsync", fsync)
+    fake = FakeSpaceTrack("\n".join(shenzhou15_tle))
+
+    with pytest.raises(KeyboardInterrupt):
+        _fetch(fake, tmp_path)
+    monkeypatch.undo()
+
+    assert not (tmp_path / "tle" / f"norad{NORAD}.json").exists()
+    assert _fetch(_NoClient(), tmp_path)[:2] == shenzhou15_tle
     assert fake.n_requests == 1
 
 
