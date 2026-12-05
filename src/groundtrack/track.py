@@ -270,11 +270,15 @@ def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetim
     2. Otherwise the newest TLE epoch at or before the window start, across all
        of the object's files. Equal epochs resolve to the first file by name.
     """
-    entries = _read_cached_tles(tle_dir, norad_id, analysis_start_utc)
+    # Fast path for a rerun: the exact file wins anyway, so read only it rather
+    # than scanning the whole cache folder (one stat instead of a directory scan).
+    if exact_path.is_file():
+        l1, l2 = _parse_first_tle_pair(exact_path.read_text(encoding="utf-8", errors="replace"))
+        if _validate_tle(l1, l2, norad_id) is None:
+            return l1, l2, exact_path
+        # Damaged: fall through, so the full scan below raises naming it.
 
-    for path, l1, l2, _ in entries:
-        if path == exact_path:
-            return l1, l2, path
+    entries = _read_cached_tles(tle_dir, norad_id, analysis_start_utc)
 
     usable = [e for e in entries if e[3] <= analysis_start_utc]
     if usable:
