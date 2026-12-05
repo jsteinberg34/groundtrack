@@ -29,6 +29,7 @@ Source code is available on `GitHub <https://github.com/jsteinberg34/groundtrack
    :caption: Getting Started
 
    installation
+   spacetrack
    quickstart
    concepts
 

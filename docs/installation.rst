@@ -49,3 +49,5 @@ Alternatively, you can pass credentials directly to ``run_pipeline()``:
    )
 
 The direct approach is useful for notebooks or environments where you manage secrets differently. Either way, credentials are never stored or logged by the library.
+
+Credentials are only used when a TLE has to be requested; runs served from the TLE cache never log in. Space-Track allows one historical TLE request per object, ever, so read :doc:`spacetrack` before your first run, in particular why ``cache_dir`` must stay the same across runs and environments.
