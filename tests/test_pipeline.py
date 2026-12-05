@@ -129,3 +129,65 @@ def test_run_pipeline_passes_a_supplied_tle_to_the_track_stage(tmp_path, monkeyp
 
     assert captured["tle"] == ("line1", "line2")
     assert captured["save_tle"] is False
+
+
+# --------------------------------------------------------------------------- #
+# The run folder records the TLE (real track stage, download stubbed)
+# --------------------------------------------------------------------------- #
+
+def _cached_tle(cache, shenzhou15_tle):
+    path = cache / "tle" / "norad56873_t020240402T084000Z_lb7d.tle"
+    path.parent.mkdir(parents=True)
+    path.write_text("\n".join(shenzhou15_tle) + "\n", encoding="utf-8")
+
+
+def test_run_pipeline_records_its_tle_in_the_run_folder(tmp_path, monkeypatch, capsys, shenzhou15_tle):
+    import json
+
+    seen_before_download = {}
+
+    def fake_download(**kwargs):
+        meta = tmp_path / "out" / "ev" / "track_metadata.json"
+        seen_before_download["exists"] = meta.exists()
+        return {}
+
+    monkeypatch.delenv("SPACETRACK_USER", raising=False)
+    monkeypatch.delenv("SPACETRACK_PASS", raising=False)
+    monkeypatch.setattr("groundtrack.download.download_boxes", fake_download)
+    _cached_tle(tmp_path / "cache", shenzhou15_tle)
+
+    run_pipeline(norad_id=56873, start="2024-04-02T08:40:00Z", end="2024-04-02T08:45:00Z",
+                 cache_dir=tmp_path / "cache", output_dir=tmp_path / "out", event_name="ev")
+
+    meta = json.loads((tmp_path / "out" / "ev" / "track_metadata.json").read_text(encoding="utf-8"))
+    assert seen_before_download["exists"] is True
+    assert [meta["line1"], meta["line2"]] == list(shenzhou15_tle)
+    assert meta["tle_origin"] == "space-track" and meta["tle_from_cache"] is True
+    assert 2.8 < meta["tle_age_hours"] < 2.9
+    assert meta["tle_selection"] == "before" and meta["groundtrack_version"]
+    assert "h before the start (origin: space-track)" in capsys.readouterr().out
+
+
+def test_positional_calls_still_work(tmp_path, monkeypatch, shenzhou15_tle):
+    # New parameters were appended, so 0.6.2-style positional calls still bind
+    # every argument to the same parameter.
+    from groundtrack.track import build_track_from_norad
+
+    monkeypatch.delenv("SPACETRACK_USER", raising=False)
+    monkeypatch.delenv("SPACETRACK_PASS", raising=False)
+    monkeypatch.setattr("groundtrack.download.download_boxes", lambda **kw: {})
+    _cached_tle(tmp_path / "cache", shenzhou15_tle)
+    start = datetime(2024, 4, 2, 8, 40, tzinfo=timezone.utc)
+
+    result = build_track_from_norad(
+        56873, start, start + timedelta(minutes=1), tmp_path / "cache", 7, 1, None, None,
+        tmp_path / "meta",
+    )
+    assert (tmp_path / "meta" / "track_metadata.json").exists()
+    assert result["line1"] == shenzhou15_tle[0]
+
+    pipeline_result = run_pipeline(
+        56873, "2024-04-02T08:40:00Z", "2024-04-02T08:45:00Z", tmp_path / "cache",
+        tmp_path / "out", "ev", 7, 1,
+    )
+    assert pipeline_result["track"]["line1"] == shenzhou15_tle[0]

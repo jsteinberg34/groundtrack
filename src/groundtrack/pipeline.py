@@ -184,9 +184,18 @@ def run_pipeline(
         tle_selection=tle_selection,
         tle=tle,
         save_tle=save_tle,
+        # Written before downloading, so even a run that fails later records
+        # which TLE it used.
+        save_metadata_dir=Path(output_dir) / event_name,
     )
 
     track_points = track_result["track_points"]
+
+    age = track_result.get("tle_age_hours")
+    if verbose and age is not None:
+        side = "before" if age >= 0 else "after"
+        print(f"Using TLE with epoch {track_result.get('tle_epoch_utc')}, "
+              f"{abs(age):.1f} h {side} the start (origin: {track_result.get('tle_origin')})")
 
     if verbose:
         print(f"Track built: {len(track_points)} points")
