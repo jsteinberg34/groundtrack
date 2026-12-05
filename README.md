@@ -154,11 +154,11 @@ Credentials are only used when a TLE has to be requested; runs served from the T
 
 ### Space-Track Usage and Limits
 
-Space-Track limits how its API may be used and can suspend accounts that exceed the limits, permanently for repeat offenders. The rule that matters most here: **historical TLEs (`gp_history`) may be requested once per object, for the object's lifetime.** Space-Track: "Once you download an object's history, you need to store it on your own servers; do not download it again." Overall, keep under 30 requests a minute and 300 an hour.
+Space-Track limits how its API may be used: accounts that exceed the limits may be suspended, and repeat offenders permanently. The rule that matters most here: **historical TLEs (`gp_history`) may be requested once per object, for the object's lifetime.** Space-Track: "Once you download an object's history, you need to store it on your own servers; do not download it again." Overall, keep under 30 requests a minute and 300 an hour.
 
 groundtrack keeps to this through its TLE cache in `<cache_dir>/tle/`:
 
-- It sends **at most one** `gp_history` request per object per cache folder. Any later run for that object, with any window or lookback, uses the cache and sends nothing.
+- It sends **at most one** `gp_history` request per object per cache folder that Space-Track answers, whatever the answer. Any later run for that object, with any window or lookback, uses the cache and sends nothing. (A request that fails before any answer, for example a network error, is not recorded and may be retried.)
 - It never re-requests an object to repair or refresh the cache. When the cache cannot serve a window, it raises `TLEUnavailableError` and says how to supply a TLE yourself.
 - **Use the same `cache_dir` for every run, project and environment, and do not delete it.** It is the only record of which objects have used their one request; a new folder would request them again. Where a shared folder is not possible, supply the TLEs yourself.
 - To supply a TLE yourself, save its two lines as `<cache_dir>/tle/norad{N}_manual.tle`. For this year's events, look the object up on space-track.org; for earlier years, use Space-Track's yearly bulk TLE files.

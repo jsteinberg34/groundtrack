@@ -549,7 +549,9 @@ def fetch_tle_best_before_cached(
     lookback_days: int = 30,
 ):
     """
-    Return the most recent TLE whose epoch is <= analysis_start_utc.
+    Return a TLE for the object whose epoch is <= analysis_start_utc: the one
+    cached for this exact start and lookback if present, otherwise the newest
+    such TLE in the cache, otherwise one freshly requested from Space-Track.
 
     Workflow:
         1. Look in the cache for any TLE of this object, whatever window or

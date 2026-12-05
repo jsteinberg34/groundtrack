@@ -113,7 +113,10 @@ def run_pipeline(
                         e.g. "2024-04-02T08:40:00Z"
         end:            Analysis window end — ISO string or datetime.
         cache_dir:      Directory for caching TLE files. Will be created
-                        if it does not exist.
+                        if it does not exist. Reuse the same folder for
+                        every run: it records which objects have used their
+                        one Space-Track history request (see the "Space-Track
+                        usage and limits" docs page).
         output_dir:     Base directory for all output. A subdirectory
                         named event_name will be created here.
         event_name:     Name for this run, used as the output folder name.
