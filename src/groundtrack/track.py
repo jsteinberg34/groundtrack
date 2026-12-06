@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import operator
 import os
+import re
+import sys
 import tempfile
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -16,7 +18,7 @@ from spacetrack import SpaceTrackClient
 
 from .types import TrackPoint
 from .io import get_tle_cache_dir, get_tle_cache_path, write_json
-from .exceptions import TLECacheNotice, TLEUnavailableError
+from .exceptions import TLEAgeWarning, TLECacheNotice, TLEUnavailableError
 
 
 # Space-Track's published limits that this module is written around (last
@@ -30,6 +32,12 @@ from .exceptions import TLECacheNotice, TLEUnavailableError
 # The TLE cache below is how groundtrack keeps to the first rule. The same
 # limits are explained for users in docs/spacetrack.rst; update both together.
 SPACETRACK_DOCS_URL = "https://groundtrack.readthedocs.io/en/latest/spacetrack.html"
+
+# A TLE whose epoch is further than this from the analysis start triggers
+# TLEAgeWarning. Among 317 re-entries in 2025, the TLE groundtrack picked was
+# this old in 8 cases (2.5%); a TLE more than a day older than the one picked
+# moved the ground track by a median 165 km.
+TLE_AGE_WARNING_HOURS = 24.0
 
 
 def load_spacetrack_client(username: str | None = None, password: str | None = None) -> SpaceTrackClient:
@@ -164,6 +172,14 @@ def _parse_first_tle_pair(tle_text: str):
     return None, None
 
 
+def _all_tle_pairs(tle_text: str) -> list[tuple[str, str]]:
+    """Every consecutive ``1 ``/``2 `` line pair in a text, in order."""
+    lines = [ln.strip() for ln in tle_text.splitlines() if ln.strip()]
+    return [
+        (a, b) for a, b in zip(lines, lines[1:]) if a.startswith("1 ") and b.startswith("2 ")
+    ]
+
+
 # Alpha-5 letters for catalog numbers above 99999 (I and O are skipped so they
 # are not confused with 1 and 0): "A0058" is 100058, "Z9999" is 339999.
 _ALPHA5 = {c: 10 + i for i, c in enumerate("ABCDEFGHJKLMNPQRSTUVWXYZ")}
@@ -219,10 +235,99 @@ def _validate_tle(line1: str | None, line2: str | None, norad_id: int) -> str | 
     return None
 
 
+def _read_supplied_tle(tle, norad_id: int) -> tuple[str, str]:
+    """
+    The ``(line1, line2)`` a caller passed as ``tle=``: a pair of lines, or a
+    path to a file holding exactly one TLE for the object (name and blank lines
+    allowed). Everything is checked here, before anything is written.
+    """
+    if isinstance(tle, (tuple, list)):
+        if len(tle) != 2:
+            raise ValueError(
+                f"tle must be (line1, line2) or a file path; got a sequence of {len(tle)} "
+                f"items (leave out any name line)."
+            )
+        if not all(isinstance(line, str) for line in tle):
+            raise TypeError("tle=(line1, line2) must hold two strings.")
+        line1, line2 = (line.strip() for line in tle)
+        if not (line1.startswith("1 ") and line2.startswith("2 ")):
+            raise ValueError("In tle=(line1, line2), line 1 must start with '1 ' and line 2 with '2 '.")
+    elif isinstance(tle, (str, os.PathLike)):
+        looks_like_text = isinstance(tle, str) and ("\n" in tle or tle.lstrip().startswith("1 "))
+        if looks_like_text and not Path(tle).is_file():
+            raise ValueError(
+                "tle looks like TLE text in one string; pass tle=(line1, line2) or a file path."
+            )
+        path = Path(tle)
+        # utf-8-sig drops the byte-order mark some editors (e.g. Notepad) write.
+        pairs = _all_tle_pairs(path.read_text(encoding="utf-8-sig", errors="replace"))
+
+        def for_object(pair):
+            try:
+                return _tle_catalog_number(pair[0]) == norad_id
+            except (ValueError, IndexError):
+                return False
+        mine = []
+        for pair in pairs:
+            # The same TLE listed twice (or from two sources) counts once.
+            if for_object(pair) and not any(_same_orbit(*pair, *kept) for kept in mine):
+                mine.append(pair)
+        if len(mine) != 1:
+            raise ValueError(
+                f"{path} must hold exactly one TLE for NORAD {norad_id}; it holds {len(mine)} "
+                f"(TLEs for other objects are ignored)."
+            )
+        line1, line2 = mine[0]
+    else:
+        raise TypeError(f"tle must be (line1, line2) or a file path, got {type(tle).__name__}.")
+
+    problem = _validate_tle(line1, line2, norad_id)
+    if problem:
+        raise ValueError(f"The supplied TLE cannot be used ({problem}).")
+    return line1, line2
+
+
+def _same_orbit(a1: str, a2: str, b1: str, b2: str) -> bool:
+    """
+    True if two TLEs describe the same orbit. The element-set number (line 1
+    columns 65-68) and both checksums are ignored: copies of one TLE from
+    different Space-Track sources (GP, gp_history, the yearly bulk files)
+    differ only there.
+    """
+    return a1[:64] == b1[:64] and a2[:68] == b2[:68]
+
+
+def _save_user_tle(tle_dir: Path, norad_id: int, line1: str, line2: str):
+    """
+    Save a supplied TLE as ``norad{N}_user_{EPOCH}.tle`` and return
+    ``(path, line1, line2)``. An existing file with the same orbit is reused,
+    and its lines are returned so the path holds exactly the TLE used. Nothing
+    else in the cache, in particular the request record, is touched.
+    """
+    epoch = _tle_epoch_utc(line1).strftime("%Y%m%dT%H%M%SZ")
+    path = tle_dir / f"norad{norad_id}_user_{epoch}.tle"
+    if path.exists():
+        try:
+            old1, old2 = _parse_first_tle_pair(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            old1 = old2 = None
+        if (_validate_tle(old1, old2, norad_id) is None
+                and _same_orbit(line1, line2, old1, old2)):
+            return path, old1, old2
+        raise ValueError(
+            f"{path} already holds a different TLE for the same epoch (to the second), or "
+            f"cannot be read. groundtrack will not overwrite it. If it was wrong, delete it "
+            f"and run again."
+        )
+    _atomic_write_text(path, line1 + "\n" + line2 + "\n")
+    return path, line1, line2
+
+
 def _supply_hint(norad_id: int, tle_dir: Path) -> str:
     """The part of every TLE error that tells the user what they can do."""
     return (f"To use a TLE you obtained yourself, for example by looking up NORAD ID "
-            f"{norad_id} on space-track.org, save its two lines as "
+            f"{norad_id} on space-track.org, pass it as tle=(line1, line2) to run_pipeline "
+            f"or build_track_from_norad, or save its two lines as "
             f"{tle_dir / f'norad{norad_id}_manual.tle'}. See {SPACETRACK_DOCS_URL}")
 
 
@@ -251,16 +356,31 @@ def _read_cached_tles(tle_dir: Path, norad_id: int):
 
 
 def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetime,
-                       exact_path: Path):
+                       exact_path: Path, selection: str = "before"):
     """
     Serve a TLE from the cache by object, or return None if the object has
     nothing cached. Raises if the object has cached TLEs but none usable.
+
+    With ``selection="before"`` (the default):
 
     1. A valid file for the exact request (same start and lookback) wins, so a
        rerun returns exactly what earlier versions returned.
     2. Otherwise the newest TLE epoch at or before the window start, across all
        of the object's files. Equal epochs resolve to the first file by name.
+
+    With ``selection="nearest"``: the TLE whose epoch is closest to the window
+    start, before or after it (ties go to the earlier epoch, then the first file
+    by name). Whether a request is needed does not depend on the selection.
     """
+    if selection == "nearest":
+        entries = _read_cached_tles(tle_dir, norad_id)
+        if entries:
+            path, l1, l2, _ = min(
+                entries, key=lambda e: (abs(e[3] - analysis_start_utc), e[3], e[0].name)
+            )
+            return l1, l2, path
+        return _lookup_record_only(tle_dir, norad_id)
+
     # Fast path for a rerun: the exact file wins anyway, so read only it rather
     # than scanning the whole cache folder (one stat instead of a directory scan).
     if exact_path.is_file():
@@ -283,10 +403,20 @@ def _lookup_cached_tle(tle_dir: Path, norad_id: int, analysis_start_utc: datetim
         raise TLEUnavailableError(
             f"NORAD {norad_id} already has cached TLEs (epochs {epochs}), but none is at or "
             f"before the analysis start {analysis_start_utc:%Y-%m-%dT%H:%M:%SZ}. groundtrack "
-            f"will not request it from Space-Track again, because Space-Track allows one "
-            f"history request per object. " + hint
+            f"does not request objects it already has TLEs for, because Space-Track allows "
+            f"one history request per object. To use the closest cached TLE anyway, even though "
+            f"it is from after the start, pass tle_selection=\"nearest\". " + hint
         )
 
+    return _lookup_record_only(tle_dir, norad_id)
+
+
+def _lookup_record_only(tle_dir: Path, norad_id: int):
+    """
+    The object has no TLE file: None if it has no request record either (so
+    the one request may be sent), otherwise raise with what the record says.
+    """
+    hint = _supply_hint(norad_id, tle_dir)
     record_path = _record_path(tle_dir, norad_id)
     record = _read_record(record_path, norad_id)
     if record is None:
@@ -468,11 +598,16 @@ def fetch_tle_best_before_cached(
     analysis_start_utc: datetime,
     base_cache_dir: str | Path,
     lookback_days: int = 30,
+    selection: str = "before",
 ):
     """
     Return a TLE for the object whose epoch is <= analysis_start_utc: the one
     cached for this exact start and lookback if present, otherwise the newest
     such TLE in the cache, otherwise one freshly requested from Space-Track.
+
+    With ``selection="nearest"``, the cached TLE whose epoch is closest to
+    analysis_start_utc is returned instead, even if it is after it. Whether a
+    request is sent does not depend on the selection.
 
     Workflow:
         1. Look in the cache for any TLE of this object, whatever window or
@@ -498,11 +633,43 @@ def fetch_tle_best_before_cached(
         - we want this logic to be reusable in the library
     """
     norad_id = _normalize_norad_id(norad_id)
-    if analysis_start_utc.tzinfo is None:
-        analysis_start_utc = analysis_start_utc.replace(tzinfo=timezone.utc)
-    else:
-        analysis_start_utc = analysis_start_utc.astimezone(timezone.utc)
+    _check_selection(selection)
+    analysis_start_utc = _as_utc(analysis_start_utc)
+    tle_dir = _open_tle_cache(base_cache_dir)
+    line1, line2, cache_path, _, _ = _cached_or_requested_tle(
+        st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir, selection
+    )
+    return line1, line2, cache_path
 
+
+def _caller_stacklevel() -> int:
+    """
+    The ``stacklevel`` that makes a warning point at the first frame outside
+    the groundtrack package, so it names the user's own line whether they
+    called run_pipeline, build_track_from_norad or fetch_tle_best_before_cached.
+    Call it from the function that calls ``warnings.warn``.
+    """
+    package_dir = os.path.dirname(os.path.abspath(__file__))
+    frame = sys._getframe(1)            # the function about to warn
+    level = 1
+    while frame is not None and os.path.dirname(os.path.abspath(frame.f_code.co_filename)) == package_dir:
+        frame = frame.f_back
+        level += 1
+    return level
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """A timezone-aware UTC datetime; a naive one is taken to be UTC already."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _open_tle_cache(base_cache_dir: str | Path) -> Path:
+    """
+    The TLE cache folder, created if needed. Creating it emits TLECacheNotice,
+    pointed at the user's code that called groundtrack.
+    """
     is_new_cache = not (Path(base_cache_dir) / "tle").is_dir()
     tle_dir = get_tle_cache_dir(base_cache_dir)
     if is_new_cache:
@@ -515,24 +682,63 @@ def fetch_tle_best_before_cached(
                 f"cache_dir for every run and environment, and do not delete it, or the "
                 f"same objects can be requested again. See {SPACETRACK_DOCS_URL}"
             ),
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
+    return tle_dir
+
+
+TLE_SELECTIONS = ("before", "nearest")
+
+
+def _check_selection(selection: str) -> str:
+    """Reject an unknown TLE selection before any cache folder is touched."""
+    if selection not in TLE_SELECTIONS:
+        raise ValueError(
+            f"TLE selection must be one of {TLE_SELECTIONS}, got {selection!r}: \"before\" "
+            f"uses the newest cached TLE at or before the analysis start, \"nearest\" the "
+            f"one closest to it in either direction."
+        )
+    return selection
+
+
+def _tle_origin(path: Path, norad_id: int) -> str:
+    """Where a cached TLE file came from, from its name: a Space-Track request
+    (``norad{N}_t0..._lb{D}d.tle``), the caller via ``tle=`` (``norad{N}_user_...``),
+    or anything else placed in the cache by hand."""
+    name = Path(path).name
+    if re.fullmatch(rf"norad{norad_id}_t0\d{{8}}T\d{{6}}Z_lb[\d.]+d\.tle", name):
+        return "space-track"
+    if name.startswith(f"norad{norad_id}_user_"):
+        return "user"
+    return "manual"
+
+
+def _cached_or_requested_tle(st, norad_id: int, analysis_start_utc: datetime,
+                             base_cache_dir: str | Path, lookback_days: int, tle_dir: Path,
+                             selection: str = "before"):
+    """
+    The TLE for one object and window, as
+    ``(line1, line2, cache_path, origin, from_cache)``: from the cache if the
+    object has anything there, otherwise from the object's one Space-Track request.
+    """
     cache_path = get_tle_cache_path(
         base_cache_dir,
         _cache_key(norad_id, analysis_start_utc, lookback_days),
     )
 
     # 1) Cache hit for this object, from any earlier request
-    cached = _lookup_cached_tle(tle_dir, norad_id, analysis_start_utc, cache_path)
+    cached = _lookup_cached_tle(tle_dir, norad_id, analysis_start_utc, cache_path, selection)
     if cached is not None:
-        return cached
+        line1, line2, path = cached
+        return line1, line2, path, _tle_origin(path, norad_id), True
 
     # 2) Nothing cached: the object's one history request, cached and recorded.
     # Not safe for two runs on the same object at once; groundtrack is meant to
     # run one job at a time per machine (see the Space-Track docs page).
-    return _request_and_cache_tle(
+    line1, line2, path = _request_and_cache_tle(
         st, norad_id, analysis_start_utc, lookback_days, tle_dir, cache_path
     )
+    return line1, line2, path, "space-track", False
 
 
 def build_satellite_from_tle(
@@ -656,6 +862,9 @@ def build_track_from_norad(
     username: str | None = None,
     password: str | None = None,
     save_metadata_dir: str | Path | None = None,
+    tle_selection: str = "before",
+    tle: tuple[str, str] | list[str] | str | os.PathLike | None = None,
+    save_tle: bool = True,
 ):
     """
     Full front-end track builder:
@@ -668,27 +877,72 @@ def build_track_from_norad(
             "cache_path": ...,
             "satellite_name": ...,
             "tle_epoch_utc": ...,
+            "tle_origin": ...,      # "space-track", "user" or "manual"
+            "tle_from_cache": ...,  # True if read from the cache in this call
+            "tle_age_hours": ...,   # analysis start minus TLE epoch; negative if after
             "df": ...,
             "track_points": ...
         }
+
+    A naive ``analysis_start_utc`` or ``analysis_end_utc`` is taken to be UTC.
+
+    ``tle_selection`` is ``"before"`` (default: the newest cached TLE at or
+    before the analysis start) or ``"nearest"`` (the cached TLE closest to it,
+    before or after).
+
+    ``tle`` supplies the TLE yourself: ``(line1, line2)`` or a path to a file
+    holding one TLE for the object. It is checked, then used exactly; the cache
+    is not searched for a TLE, Space-Track is not contacted, and
+    ``tle_selection`` and ``lookback_days`` are ignored. With ``save_tle=True``
+    (default) it is saved as ``<cache_dir>/tle/norad{N}_user_{EPOCH}.tle``, so
+    later runs for this object can use it under the usual selection rules, and
+    groundtrack will then not request the object from Space-Track; delete that
+    file to undo it. With ``save_tle=False`` nothing
+    is written and ``cache_path`` is None: use this when your own system keeps
+    the TLEs.
 
     Why this exists:
     ----------------
     This is the real replacement for the notebook front half. It gives the
     library a clean way to start from a NORAD ID and analysis window.
     """
+    from . import __version__
+
     norad_id = _normalize_norad_id(norad_id)
+    _check_selection(tle_selection)
+    analysis_start_utc = _as_utc(analysis_start_utc)
+    analysis_end_utc = _as_utc(analysis_end_utc)
 
-    # Logs in only if the TLE has to be requested; cached runs need no credentials.
-    st = _LazySpaceTrackClient(username=username, password=password)
-
-    line1, line2, cache_path = fetch_tle_best_before_cached(
-        st=st,
-        norad_id=norad_id,
-        analysis_start_utc=analysis_start_utc,
-        base_cache_dir=base_cache_dir,
-        lookback_days=lookback_days,
-    )
+    if tle is not None:
+        # Checked before any folder is created, then used exactly.
+        line1, line2 = _read_supplied_tle(tle, norad_id)
+        tle_origin, tle_from_cache, cache_path = "user", False, None
+        if save_tle:
+            tle_dir = _open_tle_cache(base_cache_dir)
+            cache_path, line1, line2 = _save_user_tle(tle_dir, norad_id, line1, line2)
+    else:
+        # Logs in only if the TLE has to be requested; cached runs need no credentials.
+        st = _LazySpaceTrackClient(username=username, password=password)
+        tle_dir = _open_tle_cache(base_cache_dir)
+        line1, line2, cache_path, tle_origin, tle_from_cache = _cached_or_requested_tle(
+            st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir,
+            tle_selection,
+        )
+    tle_epoch = _tle_epoch_utc(line1)
+    tle_age_hours = (analysis_start_utc - tle_epoch).total_seconds() / 3600.0
+    if abs(tle_age_hours) > TLE_AGE_WARNING_HOURS:
+        side = "before" if tle_age_hours > 0 else "after"
+        warnings.warn(
+            TLEAgeWarning(
+                f"The TLE used for NORAD {norad_id} has epoch {tle_epoch:%Y-%m-%dT%H:%M:%SZ}, "
+                f"{abs(tle_age_hours):.1f} h {side} the analysis start "
+                f"{analysis_start_utc:%Y-%m-%dT%H:%M:%SZ} (origin: {tle_origin}). A TLE this far "
+                f"from the window can move the ground track by tens to hundreds of km and its "
+                f"timing by minutes. For a closer one, look up NORAD ID {norad_id} on "
+                f"space-track.org and pass it as tle=(line1, line2). See {SPACETRACK_DOCS_URL}"
+            ),
+            stacklevel=_caller_stacklevel(),
+        )
 
     sat, ts = build_satellite_from_tle(
         line1=line1,
@@ -710,9 +964,12 @@ def build_track_from_norad(
     result = {
         "line1": line1,
         "line2": line2,
-        "cache_path": str(cache_path),
+        "cache_path": str(cache_path) if cache_path is not None else None,
         "satellite_name": sat.name,
         "tle_epoch_utc": sat.epoch.utc_iso(),
+        "tle_origin": tle_origin,
+        "tle_from_cache": tle_from_cache,
+        "tle_age_hours": tle_age_hours,
         "df": df,
         "track_points": track_points,
     }
@@ -721,15 +978,21 @@ def build_track_from_norad(
     if save_metadata_dir is not None:
         metadata = {
             "norad_id": norad_id,
-            "analysis_start_utc": analysis_start_utc.astimezone(timezone.utc).isoformat(),
-            "analysis_end_utc": analysis_end_utc.astimezone(timezone.utc).isoformat(),
-            "lookback_days": lookback_days,
+            "analysis_start_utc": analysis_start_utc.isoformat(),
+            "analysis_end_utc": analysis_end_utc.isoformat(),
+            # Both are ignored when the TLE was supplied, so record them as None.
+            "lookback_days": lookback_days if tle is None else None,
+            "tle_selection": tle_selection if tle is None else None,
             "step_seconds": step_seconds,
-            "cache_path": str(cache_path),
+            "cache_path": str(cache_path) if cache_path is not None else None,
             "tle_epoch_utc": sat.epoch.utc_iso(),
+            "tle_origin": tle_origin,
+            "tle_from_cache": tle_from_cache,
+            "tle_age_hours": tle_age_hours,
             "line1": line1,
             "line2": line2,
             "n_track_points": len(track_points),
+            "groundtrack_version": __version__,
         }
 
         write_json(Path(save_metadata_dir) / "track_metadata.json", metadata)

@@ -1,6 +1,19 @@
 Changelog
 =========
 
+0.7.0 (2026-12-05)
+------------------
+
+- **Supply a TLE yourself with** ``tle=``. ``run_pipeline`` and ``build_track_from_norad`` accept ``tle=(line1, line2)`` or a path to a file holding one TLE for the object. It is checked (format, checksums, catalog number equal to ``norad_id``), then used exactly: the cache is not searched for a TLE and Space-Track is never contacted, so no credentials are needed. This is now the preferred way to supply a TLE; files saved in the cache by hand keep working.
+- By default a supplied TLE is saved as ``<cache_dir>/tle/norad{N}_user_{EPOCH}.tle``, so later runs for the object can use it, and groundtrack will then not request that object from Space-Track. It never touches the request record ``norad{N}.json``, so deleting that file fully undoes it. The same TLE from another Space-Track source (differing only in element-set number and checksum) reuses the saved file; a different TLE with the same epoch is refused with instructions. ``save_tle=False`` writes nothing, for systems that keep their own TLE store.
+- **Every track reports the TLE it used.** The ``build_track_from_norad`` result gains ``tle_origin`` (``space-track``, ``user`` or ``manual``), ``tle_from_cache`` and ``tle_age_hours`` (analysis start minus TLE epoch; negative when the TLE is from after the start). ``run_pipeline`` now writes ``track_metadata.json`` into each run folder before downloading, with the TLE lines, epoch, age, origin, selection mode and groundtrack version, and prints the TLE's epoch, age and origin when verbose.
+- **New** ``TLEAgeWarning`` when the TLE's epoch is more than 24 hours from the analysis start, before or after. Among 317 re-entries in 2025 that happened in 8 cases (2.5%), where a TLE that much older moved the ground track by a median 165 km. Like ``TLECacheNotice``, it now points at the caller's own code, also when called through ``run_pipeline``.
+- **New opt-in** ``tle_selection="nearest"`` (``selection=`` on ``fetch_tle_best_before_cached``): use the cached TLE whose epoch is closest to the analysis start, even if after it. The default ``"before"`` is unchanged. It also gives a way past the "all cached TLEs are after the window start" error without another request.
+- Error messages name ``tle=`` first when saying how to supply a TLE.
+- ``build_track_from_norad`` now treats a naive analysis start and end as UTC throughout; its ``track_metadata.json`` previously treated them as local time.
+- New parameters are appended to the existing signatures, so positional calls keep working. The Space-Track request itself, the cache layout and the one-request rule are unchanged.
+- Corrected the documented ``corridor_km`` default (200 km) and ``post_pad_minutes`` default (derived from the corridor) on the concepts and pipeline pages.
+
 0.6.2 (2026-12-05)
 ------------------
 

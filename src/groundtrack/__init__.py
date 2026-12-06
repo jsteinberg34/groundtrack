@@ -5,7 +5,7 @@ Tools for discovering seismic signals from atmospheric re-entry events
 using orbital ground tracks and seismic station data.
 """
 
-__version__ = "0.6.2"
+__version__ = "0.7.0"
 
 # Allow user to import below functions directly from the package
 from .download import download_boxes 
@@ -20,7 +20,7 @@ from .tiling import (
 )
 from .processing import process_boxes, process_box, process_stream
 from .pipeline import run_pipeline
-from .exceptions import TLECacheNotice, TLEUnavailableError
+from .exceptions import TLEAgeWarning, TLECacheNotice, TLEUnavailableError
 
 from .plotting import (
     plot_track_and_boxes,
