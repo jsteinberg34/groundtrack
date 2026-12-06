@@ -557,3 +557,122 @@ def test_file_ignores_unreadable_pairs_and_other_objects(tmp_path, shenzhou15_tl
     result = _build(tmp_path / "cache", tle=source)
 
     assert (result["line1"], result["line2"]) == shenzhou15_tle
+
+
+# --------------------------------------------------------------------------- #
+# Review follow-ups: warning location, input edge cases, cache untouched
+# --------------------------------------------------------------------------- #
+
+def test_warnings_from_run_pipeline_point_at_the_callers_code(tmp_path, monkeypatch, shenzhou15_tle, no_login):
+    monkeypatch.setattr("groundtrack.download.download_boxes", lambda **kw: {})
+    # 30 h before the TLE's epoch: far enough to warn, and still propagatable.
+    # (30 h after it the object has re-entered and SGP4 returns NaN positions.)
+    start = _tle_epoch_utc(shenzhou15_tle[0]) - timedelta(hours=30)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        groundtrack.run_pipeline(
+            norad_id=NORAD, start=start, end=start + timedelta(minutes=1),
+            cache_dir=tmp_path / "fresh", output_dir=tmp_path / "out", event_name="ev",
+            verbose=False, tle=shenzhou15_tle,
+        )
+
+    notices = [w for w in caught if issubclass(w.category, TLECacheNotice)]
+    ages = [w for w in caught if issubclass(w.category, groundtrack.TLEAgeWarning)]
+    assert len(notices) == 1 and len(ages) == 1
+    for w in notices + ages:
+        assert Path(w.filename).name == Path(__file__).name, w.filename
+
+
+def test_unknown_selection_is_rejected_even_with_a_supplied_tle(tmp_path, shenzhou15_tle, no_login):
+    with pytest.raises(ValueError, match="TLE selection"):
+        _build(tmp_path / "cache", tle=shenzhou15_tle, tle_selection="closest")
+    assert not (tmp_path / "cache").exists()
+
+
+def test_line_1_difference_with_the_same_epoch_is_refused(tmp_path, shenzhou15_tle, no_login):
+    l1, l2 = shenzhou15_tle
+    assert l1[53:61] == " 15012-3"                                   # BSTAR field
+    different = (_with_checksum(l1[:53] + " 25012-3" + l1[61:]), l2)
+    _build(tmp_path, tle=shenzhou15_tle)
+
+    with pytest.raises(ValueError, match="same epoch"):
+        _build(tmp_path, tle=different)
+
+
+@pytest.mark.parametrize("damage", ["garbage", "folder"])
+def test_unreadable_saved_user_file_is_refused_clearly(tmp_path, shenzhou15_tle, no_login, damage):
+    saved = tmp_path / "tle" / USER_FILE
+    saved.parent.mkdir(parents=True)
+    if damage == "garbage":
+        saved.write_text("garbage", encoding="utf-8")
+    else:
+        saved.mkdir()
+
+    with pytest.raises(ValueError, match="cannot be read"):
+        _build(tmp_path, tle=shenzhou15_tle)
+
+
+def test_nearest_breaks_equal_epochs_by_file_name(tmp_path, shenzhou15_tle):
+    _manual(tmp_path, "b_copy", shenzhou15_tle)
+    first = _manual(tmp_path, "a_copy", shenzhou15_tle)
+
+    assert _fetch(tmp_path, "nearest")[2] == first
+
+
+def test_naive_end_is_utc_in_the_metadata(tmp_path, shenzhou15_tle, no_login):
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *shenzhou15_tle)
+    end = (T0 + timedelta(minutes=1)).replace(tzinfo=None)
+
+    build_track_from_norad(NORAD, T0, end, tmp_path, save_metadata_dir=tmp_path / "run")
+
+    meta = json.loads((tmp_path / "run" / "track_metadata.json").read_text(encoding="utf-8"))
+    assert meta["analysis_end_utc"] == "2024-04-02T08:41:00+00:00"
+
+
+def test_supplying_adds_exactly_one_file_and_changes_nothing_else(tmp_path, shenzhou15_tle, no_login):
+    other = make_tle_variant(*shenzhou15_tle, epoch=T0 - timedelta(hours=9))
+    write_legacy_cache_file(tmp_path, NORAD, T0 - timedelta(days=1), 7, *other)
+    with pytest.raises(groundtrack.TLEUnavailableError):
+        fetch_tle_best_before_cached(FakeSpaceTrack(""), 25544, T0, tmp_path, lookback_days=7)
+    before = _snapshot(tmp_path)
+
+    _build(tmp_path, tle=shenzhou15_tle)
+
+    after = _snapshot(tmp_path)
+    assert {k: v for k, v in after.items() if k in before} == before
+    assert sorted(set(after) - set(before)) == [Path("tle") / USER_FILE]
+
+
+def test_damaged_cache_is_left_alone_and_the_user_tle_is_saved(tmp_path, shenzhou15_tle, no_login):
+    tle_dir = tmp_path / "tle"
+    tle_dir.mkdir()
+    (tle_dir / f"norad{NORAD}.json").write_text("{not json", encoding="utf-8")
+
+    _build(tmp_path, tle=shenzhou15_tle)
+
+    assert (tle_dir / f"norad{NORAD}.json").read_text(encoding="utf-8") == "{not json"
+    assert (tle_dir / USER_FILE).exists()
+
+
+def test_supplied_str_path_alpha5_bom_and_duplicates(tmp_path, shenzhou15_tle, no_login):
+    alpha5 = make_tle_variant(*shenzhou15_tle, catalog="A0058")
+    source = tmp_path / "1 notepad export.tle"        # starts with "1 ", but is a real file
+    source.write_bytes(("﻿" + "\n".join([*alpha5, *alpha5]) + "\n").encode("utf-8"))
+
+    result = build_track_from_norad(100058, T0, T0 + timedelta(minutes=1), tmp_path / "cache",
+                                    tle=str(source))
+
+    assert (result["line1"], result["line2"]) == alpha5
+
+
+def test_metadata_marks_options_ignored_by_tle(tmp_path, shenzhou15_tle, no_login):
+    _build(tmp_path, tle=shenzhou15_tle, tle_selection="nearest", save_metadata_dir=tmp_path / "run")
+
+    meta = json.loads((tmp_path / "run" / "track_metadata.json").read_text(encoding="utf-8"))
+    assert meta["tle_selection"] is None and meta["lookback_days"] is None
+    assert meta["tle_origin"] == "user"
+
+
+def test_origin_accepts_a_fractional_lookback_in_the_name():
+    assert track._tle_origin(Path("norad56873_t020240402T084000Z_lb7.5d.tle"), NORAD) == "space-track"

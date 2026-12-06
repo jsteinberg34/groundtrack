@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
@@ -89,7 +90,7 @@ def run_pipeline(
     verbose: bool = True,
     # --- TLE (appended so positional calls keep working) ---
     tle_selection: str = "before",
-    tle=None,
+    tle: tuple[str, str] | list[str] | str | os.PathLike | None = None,
     save_tle: bool = True,
 ) -> dict:
     """

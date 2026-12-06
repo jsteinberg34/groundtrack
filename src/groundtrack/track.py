@@ -4,6 +4,7 @@ import json
 import operator
 import os
 import re
+import sys
 import tempfile
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -252,22 +253,29 @@ def _read_supplied_tle(tle, norad_id: int) -> tuple[str, str]:
         if not (line1.startswith("1 ") and line2.startswith("2 ")):
             raise ValueError("In tle=(line1, line2), line 1 must start with '1 ' and line 2 with '2 '.")
     elif isinstance(tle, (str, os.PathLike)):
-        if isinstance(tle, str) and ("\n" in tle or tle.lstrip().startswith("1 ")):
+        looks_like_text = isinstance(tle, str) and ("\n" in tle or tle.lstrip().startswith("1 "))
+        if looks_like_text and not Path(tle).is_file():
             raise ValueError(
                 "tle looks like TLE text in one string; pass tle=(line1, line2) or a file path."
             )
         path = Path(tle)
-        pairs = _all_tle_pairs(path.read_text(encoding="utf-8", errors="replace"))
+        # utf-8-sig drops the byte-order mark some editors (e.g. Notepad) write.
+        pairs = _all_tle_pairs(path.read_text(encoding="utf-8-sig", errors="replace"))
 
         def for_object(pair):
             try:
                 return _tle_catalog_number(pair[0]) == norad_id
             except (ValueError, IndexError):
                 return False
-        mine = [pair for pair in pairs if for_object(pair)]
+        mine = []
+        for pair in pairs:
+            # The same TLE listed twice (or from two sources) counts once.
+            if for_object(pair) and not any(_same_orbit(*pair, *kept) for kept in mine):
+                mine.append(pair)
         if len(mine) != 1:
             raise ValueError(
-                f"{path} must hold exactly one TLE for NORAD {norad_id}; it holds {len(mine)}."
+                f"{path} must hold exactly one TLE for NORAD {norad_id}; it holds {len(mine)} "
+                f"(TLEs for other objects are ignored)."
             )
         line1, line2 = mine[0]
     else:
@@ -299,13 +307,17 @@ def _save_user_tle(tle_dir: Path, norad_id: int, line1: str, line2: str):
     epoch = _tle_epoch_utc(line1).strftime("%Y%m%dT%H%M%SZ")
     path = tle_dir / f"norad{norad_id}_user_{epoch}.tle"
     if path.exists():
-        old1, old2 = _parse_first_tle_pair(path.read_text(encoding="utf-8", errors="replace"))
+        try:
+            old1, old2 = _parse_first_tle_pair(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            old1 = old2 = None
         if (_validate_tle(old1, old2, norad_id) is None
                 and _same_orbit(line1, line2, old1, old2)):
             return path, old1, old2
         raise ValueError(
-            f"{path} already holds a different TLE for the same epoch, or cannot be read. "
-            f"groundtrack will not overwrite it. If it was wrong, delete it and run again."
+            f"{path} already holds a different TLE for the same epoch (to the second), or "
+            f"cannot be read. groundtrack will not overwrite it. If it was wrong, delete it "
+            f"and run again."
         )
     _atomic_write_text(path, line1 + "\n" + line2 + "\n")
     return path, line1, line2
@@ -630,6 +642,22 @@ def fetch_tle_best_before_cached(
     return line1, line2, cache_path
 
 
+def _caller_stacklevel() -> int:
+    """
+    The ``stacklevel`` that makes a warning point at the first frame outside
+    the groundtrack package, so it names the user's own line whether they
+    called run_pipeline, build_track_from_norad or fetch_tle_best_before_cached.
+    Call it from the function that calls ``warnings.warn``.
+    """
+    package_dir = os.path.dirname(os.path.abspath(__file__))
+    frame = sys._getframe(1)            # the function about to warn
+    level = 1
+    while frame is not None and os.path.dirname(os.path.abspath(frame.f_code.co_filename)) == package_dir:
+        frame = frame.f_back
+        level += 1
+    return level
+
+
 def _as_utc(dt: datetime) -> datetime:
     """A timezone-aware UTC datetime; a naive one is taken to be UTC already."""
     if dt.tzinfo is None:
@@ -640,8 +668,7 @@ def _as_utc(dt: datetime) -> datetime:
 def _open_tle_cache(base_cache_dir: str | Path) -> Path:
     """
     The TLE cache folder, created if needed. Creating it emits TLECacheNotice,
-    pointed at the code that called the public groundtrack function (this is
-    always called directly from one).
+    pointed at the user's code that called groundtrack.
     """
     is_new_cache = not (Path(base_cache_dir) / "tle").is_dir()
     tle_dir = get_tle_cache_dir(base_cache_dir)
@@ -655,7 +682,7 @@ def _open_tle_cache(base_cache_dir: str | Path) -> Path:
                 f"cache_dir for every run and environment, and do not delete it, or the "
                 f"same objects can be requested again. See {SPACETRACK_DOCS_URL}"
             ),
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
     return tle_dir
 
@@ -679,7 +706,7 @@ def _tle_origin(path: Path, norad_id: int) -> str:
     (``norad{N}_t0..._lb{D}d.tle``), the caller via ``tle=`` (``norad{N}_user_...``),
     or anything else placed in the cache by hand."""
     name = Path(path).name
-    if re.fullmatch(rf"norad{norad_id}_t0\d{{8}}T\d{{6}}Z_lb\d+d\.tle", name):
+    if re.fullmatch(rf"norad{norad_id}_t0\d{{8}}T\d{{6}}Z_lb[\d.]+d\.tle", name):
         return "space-track"
     if name.startswith(f"norad{norad_id}_user_"):
         return "user"
@@ -836,7 +863,7 @@ def build_track_from_norad(
     password: str | None = None,
     save_metadata_dir: str | Path | None = None,
     tle_selection: str = "before",
-    tle=None,
+    tle: tuple[str, str] | list[str] | str | os.PathLike | None = None,
     save_tle: bool = True,
 ):
     """
@@ -913,7 +940,7 @@ def build_track_from_norad(
                 f"timing by minutes. For a closer one, look up NORAD ID {norad_id} on "
                 f"space-track.org and pass it as tle=(line1, line2). See {SPACETRACK_DOCS_URL}"
             ),
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
 
     sat, ts = build_satellite_from_tle(
@@ -952,8 +979,9 @@ def build_track_from_norad(
             "norad_id": norad_id,
             "analysis_start_utc": analysis_start_utc.isoformat(),
             "analysis_end_utc": analysis_end_utc.isoformat(),
-            "lookback_days": lookback_days,
-            "tle_selection": tle_selection,
+            # Both are ignored when the TLE was supplied, so record them as None.
+            "lookback_days": lookback_days if tle is None else None,
+            "tle_selection": tle_selection if tle is None else None,
             "step_seconds": step_seconds,
             "cache_path": str(cache_path) if cache_path is not None else None,
             "tle_epoch_utc": sat.epoch.utc_iso(),
