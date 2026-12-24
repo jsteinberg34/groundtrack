@@ -44,7 +44,7 @@ keywords:
   - SGP4
 license: MIT
 version: 0.7.0
-date-released: '2026-12-05'
+date-released: '2026-12-24'
 references:
   - type: article
     title: "Reentry and disintegration dynamics of space debris tracked using seismic data"
