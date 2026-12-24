@@ -41,6 +41,7 @@ Each run writes ``track_metadata.json`` to ``<output_dir>/<event_name>/`` with t
 - ``corridor_km`` (default: 200.0): cross-track distance threshold for station filtering in km
 - ``pre_pad_minutes`` (default: 2.0) — time padding before the first track point in each box
 - ``post_pad_minutes`` (default: ``None``): time padding after the last track point in each box. ``None`` derives it from ``corridor_km`` and ``celerity_km_s`` (12.94 min at the default 200 km corridor; see the README)
+- ``skip_ocean`` (default: ``True``): drop boxes whose whole footprint is over open ocean before any station query. ``False`` keeps every box
 
 **Download**
 

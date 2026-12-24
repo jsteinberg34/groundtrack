@@ -131,6 +131,27 @@ def test_run_pipeline_passes_a_supplied_tle_to_the_track_stage(tmp_path, monkeyp
     assert captured["save_tle"] is False
 
 
+def test_run_pipeline_skip_ocean_controls_all_ocean_boxes(tmp_path, monkeypatch):
+    # A track wholly over the mid-Atlantic: every box is open ocean, so the
+    # real land mask drops them all by default and keeps them with False.
+    t0 = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    track_points = [
+        TrackPoint(time=t0 + timedelta(seconds=10 * i), lat=0.0, lon=-30.0 + 0.1 * i, altitude_km=100.0)
+        for i in range(40)
+    ]
+    monkeypatch.setattr("groundtrack.track.build_track_from_norad",
+                        lambda **kw: {"track_points": track_points, "line1": "", "line2": ""})
+    monkeypatch.setattr("groundtrack.download.download_boxes", lambda **kw: {})
+
+    def boxes(**kwargs):
+        return run_pipeline(norad_id=56873, start="2024-04-02T08:40:00Z", end="2024-04-02T09:00:00Z",
+                            cache_dir=tmp_path / "cache", output_dir=tmp_path / "out", event_name="ev",
+                            verbose=False, **kwargs)["boxes"]
+
+    assert boxes() == []
+    assert len(boxes(skip_ocean=False)) > 0
+
+
 # --------------------------------------------------------------------------- #
 # The run folder records the TLE (real track stage, download stubbed)
 # --------------------------------------------------------------------------- #

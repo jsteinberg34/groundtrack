@@ -92,6 +92,8 @@ def run_pipeline(
     tle_selection: str = "before",
     tle: tuple[str, str] | list[str] | str | os.PathLike | None = None,
     save_tle: bool = True,
+    # --- Tiling (appended so positional calls keep working) ---
+    skip_ocean: bool = True,
 ) -> dict:
     """
     Full end-to-end pipeline: NORAD ID -> waveforms on disk.
@@ -135,6 +137,9 @@ def run_pipeline(
                         to undo).
         save_tle:       False to use ``tle`` without writing anything to the
                         cache, for systems that keep their own TLE store.
+        skip_ocean:     True (default) drops boxes whose whole footprint is
+                        over open ocean before any station query, since they
+                        cannot hold land stations. False keeps every box.
         output_dir:     Base directory for all output. A subdirectory
                         named event_name will be created here.
         event_name:     Name for this run, used as the output folder name.
@@ -212,6 +217,7 @@ def run_pipeline(
         post_pad_minutes=post_pad_minutes,
         celerity_km_s=celerity_km_s,
         margin_seconds=margin_seconds,
+        skip_ocean=skip_ocean,
     )
 
     if verbose:
