@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
@@ -35,7 +36,8 @@ def _parse_utc(t: str | datetime) -> datetime:
     have datetime objects can pass those through unchanged.
     """
     if isinstance(t, str):
-        return datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone(timezone.utc)
+        # A string with no offset is UTC, as a naive datetime is below.
+        t = datetime.fromisoformat(t.replace("Z", "+00:00"))
     if t.tzinfo is None:
         return t.replace(tzinfo=timezone.utc)
     return t.astimezone(timezone.utc)
@@ -87,6 +89,12 @@ def run_pipeline(
     username: str | None = None,
     password: str | None = None,
     verbose: bool = True,
+    # --- TLE (appended so positional calls keep working) ---
+    tle_selection: str = "before",
+    tle: tuple[str, str] | list[str] | str | os.PathLike | None = None,
+    save_tle: bool = True,
+    # --- Tiling (appended so positional calls keep working) ---
+    skip_ocean: bool = True,
 ) -> dict:
     """
     Full end-to-end pipeline: NORAD ID -> waveforms on disk.
@@ -117,10 +125,31 @@ def run_pipeline(
                         every run: it records which objects have used their
                         one Space-Track history request (see the "Space-Track
                         usage and limits" docs page).
+        tle_selection:  "before" (default) uses the newest cached TLE at or
+                        before ``start``; "nearest" uses the cached TLE whose
+                        epoch is closest to ``start``, even if after it.
+        tle:            Supply the TLE yourself: (line1, line2) or a path to a
+                        file holding one TLE for the object. Used as given (a
+                        saved copy of the same TLE is reused); the
+                        cache is not searched for a TLE, Space-Track is not
+                        contacted, and tle_selection and lookback_days are
+                        ignored (an unknown tle_selection is still rejected). Saved to the cache unless save_tle=False; once
+                        saved, groundtrack will not request this object from
+                        Space-Track (delete <cache_dir>/tle/norad{N}_user_*.tle
+                        to undo).
+        save_tle:       False to use ``tle`` without writing anything to the
+                        cache, for systems that keep their own TLE store.
+        skip_ocean:     True (default) drops boxes whose whole footprint is
+                        over open ocean before any station query, since they
+                        cannot hold land stations. False keeps every box.
         output_dir:     Base directory for all output. A subdirectory
                         named event_name will be created here.
         event_name:     Name for this run, used as the output folder name.
-                        e.g. "shenzhou15_reentry"
+                        e.g. "shenzhou15_reentry". Rerunning into it resumes:
+                        boxes already downloaded are skipped. A folder whose
+                        track_metadata.json names a different TLE, window or
+                        step_seconds raises ValueError; changing the tiling or
+                        providers also needs a new event_name.
         providers:      Which FDSN archives to query. "auto" (the default, and
                         what None means) picks them per box from a built-in map
                         of where each archive holds stations, so a corridor
@@ -165,9 +194,21 @@ def run_pipeline(
         step_seconds=step_seconds,
         username=username,
         password=password,
+        tle_selection=tle_selection,
+        tle=tle,
+        save_tle=save_tle,
+        # Written before downloading, so even a run that fails later records
+        # which TLE it used.
+        save_metadata_dir=Path(output_dir) / event_name,
     )
 
     track_points = track_result["track_points"]
+
+    age = track_result.get("tle_age_hours")
+    if verbose and age is not None:
+        side = "before" if age >= 0 else "after"
+        print(f"Using TLE with epoch {track_result.get('tle_epoch_utc')}, "
+              f"{abs(age):.1f} h {side} the start (origin: {track_result.get('tle_origin')})")
 
     if verbose:
         print(f"Track built: {len(track_points)} points")
@@ -182,6 +223,7 @@ def run_pipeline(
         post_pad_minutes=post_pad_minutes,
         celerity_km_s=celerity_km_s,
         margin_seconds=margin_seconds,
+        skip_ocean=skip_ocean,
     )
 
     if verbose:
