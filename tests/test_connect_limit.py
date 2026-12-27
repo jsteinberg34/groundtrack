@@ -71,6 +71,7 @@ def test_dead_address_falls_back_to_a_working_one(server, monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(socket, "socket", RecordingSocket)
 
+    monkeypatch.setattr(gd, "_PREFERRED_ADDRESS", {})
     t = time.perf_counter()
     body = _opener().open(f"http://provider.test:{port}/", timeout=120).read()
     elapsed = time.perf_counter() - t
@@ -78,6 +79,13 @@ def test_dead_address_falls_back_to_a_working_one(server, monkeypatch):
     assert body == b"ok"
     assert attempts == ["192.0.2.1", "127.0.0.1"]
     assert 0.5 <= elapsed < 3.0
+
+    # The next connection goes straight to the address that worked.
+    attempts.clear()
+    t = time.perf_counter()
+    assert _opener().open(f"http://provider.test:{port}/", timeout=120).read() == b"ok"
+    assert attempts == ["127.0.0.1"]
+    assert time.perf_counter() - t < 0.5
 
 
 def test_slow_reply_is_not_cut_off_by_the_connect_limit(server, monkeypatch):
@@ -100,16 +108,16 @@ def test_reads_keep_the_clients_own_timeout(monkeypatch):
         def settimeout(self, t):
             seen.append(("read", t))
 
-    def create_connection(address, timeout, source_address=None, **kw):
-        seen.append(("connect", timeout))
+    def open_socket(address, source_address=None):
+        seen.append(("connect", address))
         return FakeSock()
 
-    monkeypatch.setattr(socket, "create_connection", create_connection)
+    monkeypatch.setattr(gd, "_open_socket", open_socket)
     for cls in (gd._LimitedHTTPConnection, gd._LimitedHTTPSConnection):
         seen.clear()
         conn = cls("provider.test", timeout=120)
         conn._create_connection(("provider.test", 443), conn.timeout, None)
-        assert seen == [("connect", gd.CONNECT_TIMEOUT_S), ("read", 120)]
+        assert seen == [("connect", ("provider.test", 443)), ("read", 120)]
 
 
 def test_new_client_installs_the_limit_before_discovering_services(monkeypatch):
@@ -141,3 +149,29 @@ def test_real_obspy_client_uses_the_limited_handlers(server, monkeypatch):
     handlers = {type(h).__name__ for h in client._url_opener.handlers}
     assert {"_LimitedHTTPHandler", "_LimitedHTTPSHandler"} <= handlers
     assert client._url_opener.handle_open["http"][0].__class__ is gd._LimitedHTTPHandler
+
+
+def test_preferred_address_is_dropped_when_it_stops_answering(server, monkeypatch):
+    monkeypatch.setattr(gd, "CONNECT_TIMEOUT_S", 0.3)
+    port = server.server_address[1]
+    gone = ("192.0.2.2", port)
+    monkeypatch.setattr(gd, "_PREFERRED_ADDRESS",
+                        {("provider.test", port): (socket.AF_INET, socket.SOCK_STREAM, 6, gone)})
+    real_getaddrinfo, real_socket = socket.getaddrinfo, socket.socket
+
+    def getaddrinfo(host, p, *a, **k):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        return real_getaddrinfo(host, p, *a, **k)
+
+    class S(real_socket):
+        def connect(self, address):
+            if address == gone:
+                time.sleep(self.gettimeout())
+                raise socket.timeout("timed out")
+            return super().connect(address)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(socket, "socket", S)
+    assert _opener().open(f"http://provider.test:{port}/", timeout=10).read() == b"ok"
+    assert gd._PREFERRED_ADDRESS[("provider.test", port)][3] == ("127.0.0.1", port)

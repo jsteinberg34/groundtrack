@@ -243,6 +243,50 @@ MAX_WORKERS_CAP = 10
 CONNECT_TIMEOUT_S = 10.0
 
 
+# The address that last accepted a connection, per (host, port), for this
+# process. A provider host can resolve to several addresses with one of them
+# not answering (NRCAN on 2026-12-27); trying every address in DNS order would
+# pay CONNECT_TIMEOUT_S on that one for every new connection, about 11 times a
+# run. Trying the last address that worked first pays it once.
+_PREFERRED_ADDRESS: dict = {}
+
+
+def _open_socket(address, source_address=None):
+    """
+    Connect to (host, port), giving each address CONNECT_TIMEOUT_S, starting
+    with the address that last worked for this host and port.
+    """
+    host, port = address[0], address[1]
+    key = (host, port)
+    preferred = _PREFERRED_ADDRESS.get(key)
+    candidates = [preferred] if preferred is not None else []
+    last_error = None
+    for i in range(2):
+        if i == 1:
+            candidates = [(fam, typ, proto, sa) for fam, typ, proto, _, sa
+                          in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+                          if (fam, typ, proto, sa) != preferred]
+        for fam, typ, proto, sa in candidates:
+            sock = None
+            try:
+                sock = socket.socket(fam, typ, proto)
+                sock.settimeout(CONNECT_TIMEOUT_S)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sa)
+                _PREFERRED_ADDRESS[key] = (fam, typ, proto, sa)
+                return sock
+            except OSError as e:
+                last_error = e
+                if sock is not None:
+                    sock.close()
+                if (fam, typ, proto, sa) == preferred:
+                    _PREFERRED_ADDRESS.pop(key, None)
+    if last_error is not None:
+        raise last_error
+    raise OSError(f"getaddrinfo returned no addresses for {host}")
+
+
 def _connect_limited(connection_cls):
     """An http.client connection class whose connect step gives up after CONNECT_TIMEOUT_S per address."""
 
@@ -251,9 +295,9 @@ def _connect_limited(connection_cls):
             super().__init__(*args, **kwargs)
 
             def create(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, **kw):
-                # socket.create_connection tries each address the host resolves
-                # to, each with this timeout, so a dead one costs at most it.
-                sock = socket.create_connection(address, CONNECT_TIMEOUT_S, source_address, **kw)
+                # Each address the host resolves to gets CONNECT_TIMEOUT_S, so a
+                # dead one costs at most that, and only until another works.
+                sock = _open_socket(address, source_address)
                 # Then reads use the client's own timeout, unchanged.
                 sock.settimeout(None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout)
                 return sock
@@ -963,9 +1007,21 @@ def download_boxes(
     # them. Clients without a base_url (test fakes) fall back to their name.
     clients = {}
     permits_by_server: dict[str, threading.BoundedSemaphore] = {}
-    for provider_name in provider_names:
+    # Service discovery is a few requests per provider; building the clients
+    # side by side instead of one after another saves seconds per run.
+    def _build(name):
         try:
-            client = _new_client(provider_name)
+            return name, _new_client(name), None
+        except Exception as e:
+            return name, None, e
+
+    with ThreadPoolExecutor(max_workers=max(1, len(provider_names))) as pool:
+        built = list(pool.map(_build, provider_names))
+
+    for provider_name, client, error in built:
+        try:
+            if error is not None:
+                raise error
             server = getattr(client, "base_url", None) or provider_name
             permits = permits_by_server.setdefault(
                 server, threading.BoundedSemaphore(PROVIDER_CONCURRENCY_LIMIT)
