@@ -258,3 +258,29 @@ def test_run_pipeline_defaults_to_zero_overlap():
     from groundtrack.pipeline import run_pipeline
     assert inspect.signature(run_pipeline).parameters["overlap_km"].default == 0.0
     assert inspect.signature(track_to_box_windows).parameters["overlap_km"].default == 0.0
+
+
+def _vertex_track(r_km, step_km, half_steps=200):
+    """Great circle whose closest approach to the North Pole (r_km) falls halfway between two samples."""
+    latv = 90.0 - np.degrees(r_km / R)
+    s = (np.arange(-half_steps, half_steps + 1) + 0.5) * step_km
+    la, lo = _dest(np.full(s.size, latv), np.full(s.size, 180.0), np.where(s >= 0, 90.0, 270.0), np.abs(s))
+    return [TrackPoint(time=T0 + timedelta(seconds=i), lat=float(a), lon=float(wrap_lon_deg(b)))
+            for i, (a, b) in enumerate(zip(la, lo))]
+
+
+def test_pole_passed_between_samples_is_inside_a_box():
+    # Every sample is just over D_KM from the pole, but the track between them is just under.
+    track = _vertex_track(D_KM - 0.02, 7.4)
+    assert min(90.0 - p.lat for p in track) > kilometers2degrees(D_KM)
+    windows = track_to_box_windows(track, corridor_km=D_KM, skip_ocean=False)
+    assert any(inside(w.box, 89.9999, 0.0) for w in windows)
+
+
+@pytest.mark.parametrize("extra_km", [0.5, 5.0, 30.0])
+def test_poleward_edge_reaches_the_corridor_near_a_pole(extra_km):
+    # The furthest corridor point towards the pole is due north of the track's highest point.
+    track = _vertex_track(D_KM + extra_km, 7.4)
+    windows = track_to_box_windows(track, corridor_km=D_KM, skip_ocean=False)
+    reach = 90.0 - np.degrees(extra_km / R)
+    assert max(w.box.lat_max for w in windows) >= reach - 1e-6

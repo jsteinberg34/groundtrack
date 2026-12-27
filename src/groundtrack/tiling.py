@@ -226,6 +226,13 @@ _MAX_SIZING_STEP_KM = 10.0
 # bounds and the station filter's own distance calculation.
 _EDGE_MARGIN_DEG = 1e-4
 
+# Near a pole the track's heading turns quickly, so the track's highest point
+# (and its closest approach to the pole) can fall between sampled points far
+# enough to matter. A stretch with a point within corridor_km plus this of a
+# pole is sized from a track interpolated to _POLAR_STEP_KM.
+_POLAR_ZONE_KM = 300.0
+_POLAR_STEP_KM = 0.5
+
 
 def _destination(lat_deg, lon_deg, azimuth_deg, dist_km):
     """Great-circle destination point; the longitude is not wrapped."""
@@ -309,10 +316,17 @@ def corridor_box_bounds(track, first_index, last_index, corridor_km):
 
     seg = np.arccos(np.clip(np.sum(
         _unit_vectors(lats[:-1], lons[:-1]) * _unit_vectors(lats[1:], lons[1:]), axis=-1), -1.0, 1.0))
-    if float(seg.max()) * _EARTH_RADIUS_KM > _MAX_SIZING_STEP_KM:
-        lats, lons = _densify(lats, lons, _MAX_SIZING_STEP_KM)
+    polar = bool(np.any(np.radians(90.0 - np.abs(lats)) * _EARTH_RADIUS_KM <= corridor_km + _POLAR_ZONE_KM))
+    step = _POLAR_STEP_KM if polar else _MAX_SIZING_STEP_KM
+    if float(seg.max()) * _EARTH_RADIUS_KM > step:
+        lats, lons = _densify(lats, lons, step)
 
-    near_pole = np.radians(90.0 - np.abs(lats)) <= d
+    # Between two samples the track can pass closer to a pole than either
+    # sample, by at most (step/2)^2 / (2 * radius of the turn); allowing the
+    # half step itself is a safe over-estimate. A box that reaches the pole a
+    # few hundred metres early only spans longitudes it did not need to.
+    tol = (step / 2.0) / _EARTH_RADIUS_KM if polar else 0.0
+    near_pole = np.radians(90.0 - np.abs(lats)) <= d + tol
     if near_pole.any():
         # Every longitude meets at the pole, so the box spans them all.
         north = bool(np.any(near_pole & (lats > 0)))
@@ -328,6 +342,12 @@ def corridor_box_bounds(track, first_index, last_index, corridor_km):
     az[-1] = _azimuth(lats[-1], lons[-1], lats[-2], lons[-2])
 
     all_lats, all_lons = [lats], [lons]
+    if polar:
+        # Near a pole the corridor's furthest point towards it is due
+        # poleward of the track's highest (lowest) point, which right-angle
+        # offsets from nearby samples can miss by kilometres; that point is
+        # within corridor_km of the track, so the box holds it.
+        all_lats.append(np.array([lats.max() + d_deg, lats.min() - d_deg]))
     for side in (90.0, -90.0):
         a = az + side
         la2, lo2 = _destination(lats, lons, a, corridor_km)
