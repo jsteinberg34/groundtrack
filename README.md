@@ -60,7 +60,7 @@ Groundtrack is a Python library developed for discovering and analyzing seismic 
 
 1. Fetches TLE elements from Space-Track using a user-provided NORAD ID
 2. Propagates the ground track over a user-defined analysis window
-3. Tiles the track into spatial boxes, automatically skips boxes that are entirely over open ocean, and queries FDSN providers for nearby seismic stations in the remaining boxes
+3. Tiles the track into spatial boxes, each holding the whole corridor around its stretch of track, automatically skips boxes that are entirely over open ocean, and queries FDSN providers for nearby seismic stations in the remaining boxes
 4. Downloads waveform data for stations within a configurable distance from the ground track
 5. Applies instrument response removal and bandpass filtering
 6. Provides optional visualization tools for validating output

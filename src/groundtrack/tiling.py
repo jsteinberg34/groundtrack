@@ -154,6 +154,12 @@ def filter_ocean_boxes(windows, grid_n=5):
     drops any box where every point is ocean. Boxes that contain at least
     one land point are kept.
 
+    track_to_box_windows(skip_ocean=True) applies this to each box's stretch
+    of track padded by corridor_km in latitude only, before the box is sized
+    to the corridor, so the same boxes are skipped as before 0.8.0. Applied to
+    the corridor-sized boxes it returns, it judges the larger footprint and
+    can keep a few more.
+
     Antimeridian-crossing boxes (lon_min > lon_max) are handled by splitting
     the longitude sample into two half-ranges either side of 180°, rather
     than using a single linspace which would sweep the globe in the wrong

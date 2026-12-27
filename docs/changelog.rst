@@ -1,6 +1,16 @@
 Changelog
 =========
 
+0.8.0 (2026-12-27)
+------------------
+
+- **Boxes now hold the whole corridor, so stations off a tilted track are no longer missed.** Each box was the lat/lon extent of its stretch of track padded by ``corridor_km`` in latitude only, which holds the corridor only for a track heading due east or west. For any other heading, stations the 200 km corridor filter keeps were outside every box and never queried. Each box is now the smallest lat/lon rectangle holding every point within ``corridor_km`` of its stretch of track, measured at right angles to the track (new ``tiling.corridor_box_bounds``). The first and last boxes also hold the corridor beyond the track's ends, and a box within ``corridor_km`` of a pole spans every longitude. Stations found, with the same inventories: Clarity-1 (a north-south pass) 105 to 350, Starlink-2382 505 to 532, Shenzhou-15 over its last pre-decay TIP window 639 to 640.
+- **Behaviour change:** the ``overlap_km`` default is now 0 km (was 50 km) in ``track_to_box_windows`` and ``run_pipeline``; with each box holding its whole corridor, consecutive boxes no longer need to share track. Shenzhou-15 over its last pre-decay TIP window now queries 43 boxes (was 50), 23 of which return waveforms (was 27), with the same 451 files. Passing ``overlap_km=50`` restores the old chunking, but boxes are corridor-sized either way, so box bounds, counts and identifiers differ from 0.7.0. Do not resume a 0.7.0 run folder with 0.8.0; use a new ``event_name``.
+- Which boxes ``skip_ocean`` drops is unchanged: the decision is still made on the stretch of track padded in latitude only. ``filter_ocean_boxes`` called directly on the returned boxes judges their larger footprint and can keep a few more.
+- **Long station lists no longer lose a box's data.** A box's claimed stations were sent as one ``station=`` list, and KNMI and ORFEUS reject lists longer than about 264 codes (HTTP 403, reported by ObsPy as "Authentication failed"); ``MassDownloader`` then skipped that provider for the whole box and the run still reported ``failed: 0``. A box claiming more than ``MAX_STATIONS_PER_REQUEST`` (200) stations is now downloaded in network-grouped parts of at most that many; boxes at or under it are requested exactly as before. Each box's manifest entry records ``request_parts`` and the manifest records ``max_stations_per_request``.
+- **An address that never answers costs 10 s, not 75 s.** Connecting to one address of a provider now gives up after ``CONNECT_TIMEOUT_S`` (10 s) and the provider's next address is tried; before, each request waited for the operating system's limit (75 s on macOS). On 2026-12-27 this stalled every slow benchmark run, through one of NRCAN's two addresses. Only connecting is limited: a connected server may still take ObsPy's 120 s to reply, so slow but working servers are not cut off.
+- New parameters and constants only; no signature changes besides the ``overlap_km`` default.
+
 0.7.0 (2026-12-26)
 ------------------
 

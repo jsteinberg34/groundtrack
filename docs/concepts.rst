@@ -20,9 +20,11 @@ The key physical insight is that sonic booms from re-entry travel roughly perpen
 Spatial Tiling
 --------------
 
-Rather than working with the full track at once, groundtrack divides it into overlapping *boxes*. Each box covers roughly 300 km of along-track distance, is padded by the corridor distance in the latitudinal direction, and has a time window derived from when the object was in that segment.
+Rather than working with the full track at once, groundtrack divides it into *boxes*. Each box covers roughly 300 km of along-track distance and has a time window derived from when the object was in that segment.
 
-The boxes overlap by 50 km. This ensures that a station near the boundary between two boxes gets captured by at least one of them, rather than falling through the gap.
+Each box is the smallest latitude/longitude rectangle that holds the whole corridor around its stretch of track: every point within ``corridor_km`` of the track, measured at right angles to it. The corridor of a tilted track is a tilted band, so its corners set the box's edges; on a track heading north at the default 200 km, the box reaches 200 km east and west of the track. The first and last boxes also hold the corridor beyond the track's ends (the station filter keeps stations within ``corridor_km`` of the track's first and last points), and a box whose stretch of track comes within ``corridor_km`` of a pole spans every longitude. Until 0.8.0 boxes were padded by the corridor in latitude only, which held the whole corridor only for tracks heading due east or west.
+
+Consecutive boxes meet at one track point by default (``overlap_km=0``): the next box's stretch starts where the previous one ends. Because each box holds its whole corridor, no station falls between them. Neighbouring boxes still overlap in area where the track runs diagonally, since each rectangle must hold a tilted band; a station inside two boxes is downloaded once (see below).
 
 Each box is independent — it has its own geographic bounds, its own time window, and its own output directory. This design makes the download step resumable: if a run gets interrupted, boxes that were already completed are skipped on the next run.
 
@@ -51,7 +53,7 @@ This two-phase approach is the key efficiency win. By filtering stations before 
 Station Ownership Across Boxes
 ------------------------------
 
-Neighbouring boxes deliberately overlap, so a single physical station is frequently within the corridor of two or three of them. Downloading it once per box would fetch the same data repeatedly — on the Shenzhou-15 reference event that accounted for roughly one file in six.
+Neighbouring boxes overlap in area, so a single physical station is frequently inside two or three of them. Downloading it once per box would fetch the same data repeatedly — on the Shenzhou-15 reference event that accounted for roughly one file in six.
 
 Instead, each station is *claimed* by whichever box reaches it first and downloaded exactly once, over that box's own time window. Because consecutive boxes are only tens of seconds apart while their windows span many minutes, the windows overlap almost entirely, so a station is covered essentially as well by one box's window as by the union of every box it falls in — for far less data.
 

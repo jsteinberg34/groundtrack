@@ -7,7 +7,9 @@ The ``download`` module handles waveform acquisition from FDSN seismic data prov
 
 **Phase 2** — distance filtering. Each candidate station is checked against the corridor distance threshold, keeping only stations within ``corridor_km`` of the actual ground track.
 
-**Phase 3** — ownership and waveform download. Because neighbouring boxes overlap, the same physical station is often within the corridor of several of them. Each station is claimed by whichever box reaches it first and downloaded exactly once, using that box's own time window; other boxes skip it. ``MassDownloader`` then fetches the waveforms for the stations this box claimed.
+**Phase 3** — ownership and waveform download. Because neighbouring boxes overlap in area, the same physical station is often inside several of them. Each station is claimed by whichever box reaches it first and downloaded exactly once, using that box's own time window; other boxes skip it. ``MassDownloader`` then fetches the waveforms for the stations this box claimed. A box that claimed more than ``MAX_STATIONS_PER_REQUEST`` (200) stations is downloaded in parts of at most that many, grouped by network, because some providers reject a longer ``station=`` list (KNMI and ORFEUS answer HTTP 403 above about 264 codes) and ``MassDownloader`` then skips that provider for the whole box without failing the run. Each box's manifest entry records ``request_parts``.
+
+**Connecting.** Opening a connection to one address of a provider gives up after ``CONNECT_TIMEOUT_S`` (10 s) and the provider's next address is tried, instead of waiting for the operating system's limit (75 s on macOS) on an address that never answers. Only connecting is limited; a connected server may take ObsPy's full 120 s to reply.
 
 .. note::
    Within Phase 3, ``MassDownloader`` applies its own per-station rules, and a station dropped by any of them is listed in that box's ``claimed_not_downloaded`` rather than counted as a failure. Groundtrack sets them as follows:
