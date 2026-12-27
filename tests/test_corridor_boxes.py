@@ -213,7 +213,7 @@ def test_ocean_skipping_decides_on_the_latitude_padded_rectangle():
         assert w.box == by_id[w.box.box_id]
 
 
-@pytest.mark.parametrize("name", ["north-south", "east-west", "diagonal 45", "diagonal 135"])
+@pytest.mark.parametrize("name", ["north-south", "east-west", "diagonal 45", "diagonal 135", "antimeridian"])
 def test_window_covers_every_station_a_box_can_claim(name):
     track = TRACKS[name]()
     windows = track_to_box_windows(track, overlap_km=0.0, corridor_km=D_KM, skip_ocean=False)
