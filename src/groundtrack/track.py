@@ -804,7 +804,7 @@ def _check_selection(selection: str) -> str:
 
 
 def _tle_origin(path: Path, norad_id: int) -> str:
-    """Where a cached TLE file came from, from its name: a Space-Track request
+    """Where a cached TLE file came from, inferred from its name alone: a Space-Track request
     (``norad{N}_t0..._lb{D}d.tle``), the caller via ``tle=`` (``norad{N}_user_...``),
     or anything else placed in the cache by hand."""
     name = Path(path).name
@@ -988,12 +988,20 @@ def build_track_from_norad(
 
     A naive ``analysis_start_utc`` or ``analysis_end_utc`` is taken to be UTC.
 
+    ``save_metadata_dir`` writes ``track_metadata.json`` there. If that file
+    already exists and names a different TLE, analysis window or
+    ``step_seconds``, or cannot be read, ValueError is raised before the TLE is
+    saved or the record written (a different window before any TLE lookup), so
+    the record always describes the data in the folder.
+
     ``tle_selection`` is ``"before"`` (default: the newest cached TLE at or
     before the analysis start) or ``"nearest"`` (the cached TLE closest to it,
     before or after).
 
     ``tle`` supplies the TLE yourself: ``(line1, line2)`` or a path to a file
-    holding one TLE for the object. It is checked, then used exactly; the cache
+    holding one TLE for the object. It is checked, then used as given (if the
+    same TLE is already saved, the saved copy is used; copies can differ only in
+    element-set number and checksum); the cache
     is not searched for a TLE, Space-Track is not contacted, and
     ``tle_selection`` and ``lookback_days`` are ignored. With ``save_tle=True``
     (default) it is saved as ``<cache_dir>/tle/norad{N}_user_{EPOCH}.tle``, so
@@ -1011,6 +1019,7 @@ def build_track_from_norad(
     from . import __version__
 
     norad_id = _normalize_norad_id(norad_id)
+    # Checked even when tle is given and it is not used, so a typo never hides.
     _check_selection(tle_selection)
     analysis_start_utc = _as_utc(analysis_start_utc)
     analysis_end_utc = _as_utc(analysis_end_utc)
@@ -1021,7 +1030,7 @@ def build_track_from_norad(
     _check_run_window(run_record, analysis_start_utc, analysis_end_utc, step_seconds)
 
     if tle is not None:
-        # Checked before any folder is created, then used exactly.
+        # Checked before any folder is created, then used as given.
         line1, line2 = _read_supplied_tle(tle, norad_id)
         tle_origin, tle_from_cache, cache_path = "user", False, None
         # Before saving, so a refused run leaves the cache untouched.

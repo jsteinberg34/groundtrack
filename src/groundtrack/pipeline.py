@@ -129,10 +129,11 @@ def run_pipeline(
                         before ``start``; "nearest" uses the cached TLE whose
                         epoch is closest to ``start``, even if after it.
         tle:            Supply the TLE yourself: (line1, line2) or a path to a
-                        file holding one TLE for the object. Used exactly; the
+                        file holding one TLE for the object. Used as given (a
+                        saved copy of the same TLE is reused); the
                         cache is not searched for a TLE, Space-Track is not
                         contacted, and tle_selection and lookback_days are
-                        ignored. Saved to the cache unless save_tle=False; once
+                        ignored (an unknown tle_selection is still rejected). Saved to the cache unless save_tle=False; once
                         saved, groundtrack will not request this object from
                         Space-Track (delete <cache_dir>/tle/norad{N}_user_*.tle
                         to undo).
@@ -144,7 +145,11 @@ def run_pipeline(
         output_dir:     Base directory for all output. A subdirectory
                         named event_name will be created here.
         event_name:     Name for this run, used as the output folder name.
-                        e.g. "shenzhou15_reentry"
+                        e.g. "shenzhou15_reentry". Rerunning into it resumes:
+                        boxes already downloaded are skipped. A folder whose
+                        track_metadata.json names a different TLE, window or
+                        step_seconds raises ValueError; changing the tiling or
+                        providers also needs a new event_name.
         providers:      Which FDSN archives to query. "auto" (the default, and
                         what None means) picks them per box from a built-in map
                         of where each archive holds stations, so a corridor

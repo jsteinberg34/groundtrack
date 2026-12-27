@@ -28,11 +28,11 @@ Parameters Reference
 
 - ``lookback_days`` (default: 7): how far back to search for a valid TLE before the analysis start time (ignored when ``tle`` is given)
 - ``step_seconds`` (default: 1) — time step between propagated track points in seconds
-- ``tle`` (default: ``None``): supply the TLE yourself, as ``(line1, line2)`` or a path to a file holding one TLE for the object. It is used exactly, without searching the cache for a TLE or contacting Space-Track, and ``tle_selection`` and ``lookback_days`` are then ignored. See :doc:`../spacetrack`
+- ``tle`` (default: ``None``): supply the TLE yourself, as ``(line1, line2)`` or a path to a file holding one TLE for the object. It is used as given (a saved copy of the same TLE is reused), without searching the cache for a TLE or contacting Space-Track, and ``tle_selection`` and ``lookback_days`` are then ignored (an unknown ``tle_selection`` is still rejected). See :doc:`../spacetrack`
 - ``save_tle`` (default: ``True``): save a supplied ``tle`` to the cache, where later runs can use it under the usual selection rules (groundtrack then will not request that object). ``False`` writes nothing, for systems that keep their own TLE store
 - ``tle_selection`` (default: ``"before"``): ``"before"`` uses the newest cached TLE at or before ``start``; ``"nearest"`` the cached TLE closest to ``start``, even if after it
 
-Each run writes ``track_metadata.json`` to ``<output_dir>/<event_name>/`` with the TLE lines, its epoch, age and origin, the selection mode and the groundtrack version.
+Each run writes ``track_metadata.json`` to ``<output_dir>/<event_name>/`` with the TLE lines, its epoch, age and origin, the selection mode and the groundtrack version. Rerunning into the same ``event_name`` resumes it (boxes already downloaded are skipped), so a run whose TLE, window or ``step_seconds`` differs from the folder's record is refused with ``ValueError``; use a new ``event_name`` for it, and also when changing the tiling or providers (see :doc:`../spacetrack`).
 
 **Tiling**
 
