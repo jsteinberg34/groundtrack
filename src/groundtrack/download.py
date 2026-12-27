@@ -228,6 +228,15 @@ def _split_obtainable(
 MAX_WORKERS_CAP = 10
 
 
+# Most station codes one download request may carry. MassDownloader sends a
+# box's claimed stations as one comma-separated station= list in a GET, and
+# some providers reject long lists: KNMI and ORFEUS answered HTTP 403 above
+# 264 codes (1,353 characters OK, 1,393 rejected; measured 2026-10-05), and
+# MassDownloader then skips that provider for the whole box without failing
+# the run. A box claiming more is downloaded in parts of at most this many.
+MAX_STATIONS_PER_REQUEST = 200
+
+
 # Every client method a run uses to reach a provider: get_stations for the
 # inventory stage and MassDownloader's availability query, the bulk pair for
 # MassDownloader's waveform and StationXML downloads. As of ObsPy 1.5.0
@@ -343,6 +352,32 @@ def _claim_stations(kept_stations, claimed: set, claim_lock) -> list[dict]:
         mine = [s for s in kept_stations if _station_key(s) not in claimed]
         claimed.update(_station_key(s) for s in mine)
     return mine
+
+
+def _station_groups(stations, limit: int | None = None) -> list[list[dict]]:
+    """
+    Split a box's claimed stations into parts small enough for any provider.
+
+    A box at or under the limit stays one part, so it is requested exactly as
+    before. Larger boxes are sorted by network and station and cut into
+    consecutive parts, so each part's network= list stays short too: ObsPy
+    matches every listed network against every listed station, and fewer
+    networks per part means fewer matches the box never claimed.
+    """
+    limit = MAX_STATIONS_PER_REQUEST if limit is None else limit
+    stations = list(stations)
+    if len({s["station"] for s in stations}) <= limit:
+        return [stations]
+    ordered = sorted(stations, key=lambda s: (s["network"], s["station"]))
+    groups, current, codes = [], [], set()
+    for s in ordered:
+        if s["station"] not in codes and len(codes) == limit:
+            groups.append(current)
+            current, codes = [], set()
+        current.append(s)
+        codes.add(s["station"])
+    groups.append(current)
+    return groups
 
 
 def _release_unwritten_claims(mine, wav_dir: Path, claimed: set, claim_lock) -> list[dict]:
@@ -564,26 +599,15 @@ def _process_one_box(
     # ------------------------------------------------------------
     # Stage 3: bulk waveform download via MassDownloader
     # ------------------------------------------------------------
-    approved = {_station_key(s) for s in mine}
     download_error = None
+    groups = _station_groups(mine) if mine else []
 
-    if approved:
+    if groups:
         domain = RectangularDomain(
             minlatitude=req["lat_min"],
             maxlatitude=req["lat_max"],
             minlongitude=req["lon_min"],
             maxlongitude=req["lon_max"],
-        )
-
-        restrictions = Restrictions(
-            starttime=UTCDateTime(req["t_start_utc"]),
-            endtime=UTCDateTime(req["t_end_utc"]),
-            network=",".join(sorted({s["network"] for s in mine})),
-            station=",".join(sorted({s["station"] for s in mine})),
-            channel_priorities=list(channel_priorities),
-            location_priorities=list(location_priorities),
-            reject_channels_with_gaps=True,
-            minimum_length=0.9,
         )
 
         # Pass already-initialized Client objects rather than names: ObsPy's
@@ -596,25 +620,39 @@ def _process_one_box(
             for name in box_providers
             if name in clients and serves_waveforms(name)
         ]
-        mdl = MassDownloader(providers=download_clients)
-
-        try:
-            mdl.download(
-                domain,
-                restrictions,
-                mseed_storage=_make_mseed_storage(approved, wav_dir),
-                stationxml_storage=str(inv_dir / "{network}.{station}.xml"),
-                threads_per_client=threads_per_client,
+        errors = []
+        for group in groups:
+            restrictions = Restrictions(
+                starttime=UTCDateTime(req["t_start_utc"]),
+                endtime=UTCDateTime(req["t_end_utc"]),
+                network=",".join(sorted({s["network"] for s in group})),
+                station=",".join(sorted({s["station"] for s in group})),
+                channel_priorities=list(channel_priorities),
+                location_priorities=list(location_priorities),
+                reject_channels_with_gaps=True,
+                minimum_length=0.9,
             )
-        except Exception as e:
-            download_error = repr(e)
-            if verbose:
-                print(f"    MassDownloader error: {download_error}")
-            # Anything we claimed but never wrote goes back, so a box that has
-            # not claimed yet can still reach it.
-            released = _release_unwritten_claims(mine, wav_dir, claimed, claim_lock)
-            if verbose and released:
-                print(f"    released {len(released)} unwritten claims from {box_id}")
+            mdl = MassDownloader(providers=download_clients)
+
+            try:
+                mdl.download(
+                    domain,
+                    restrictions,
+                    mseed_storage=_make_mseed_storage({_station_key(s) for s in group}, wav_dir),
+                    stationxml_storage=str(inv_dir / "{network}.{station}.xml"),
+                    threads_per_client=threads_per_client,
+                )
+            except Exception as e:
+                errors.append(repr(e))
+                if verbose:
+                    print(f"    MassDownloader error: {errors[-1]}")
+                # Anything this part claimed but never wrote goes back, so a box
+                # that has not claimed yet can still reach it.
+                released = _release_unwritten_claims(group, wav_dir, claimed, claim_lock)
+                if verbose and released:
+                    print(f"    released {len(released)} unwritten claims from {box_id}")
+        if errors:
+            download_error = errors[0] if len(errors) == 1 else "; ".join(errors)
 
     # Stations we took responsibility for but have no file for. Recorded rather
     # than inferred from a missing file, so a station lost this way is visible.
@@ -655,6 +693,9 @@ def _process_one_box(
         "providers_skipped_by_region": skipped_by_region(
             req, box_providers, auto=auto_selection
         ),
+        # How many download requests the box was sent in (1 unless its claimed
+        # list was longer than MAX_STATIONS_PER_REQUEST; 0 if it claimed none).
+        "request_parts": len(groups),
         "mseed_files": new_mseed,
         "stationxml_files": new_xml,
     }
@@ -972,6 +1013,7 @@ def download_boxes(
         "max_workers": n_workers,
         "threads_per_client": threads_per_client,
         "provider_concurrency_limit": PROVIDER_CONCURRENCY_LIMIT,
+        "max_stations_per_request": MAX_STATIONS_PER_REQUEST,
         # Distinct stations this run took ownership of. Not every claim yields a
         # file -- a provider can decline an individual station without raising --
         # so per-box "claimed_not_downloaded" records the shortfall.

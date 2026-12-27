@@ -1532,3 +1532,103 @@ def test_run_pipeline_and_download_boxes_share_the_location_default():
     for fn in (run_pipeline, download_boxes):
         default = inspect.signature(fn).parameters["location_priorities"].default
         assert default == DEFAULT_LOCATION_PRIORITIES, fn.__name__
+
+
+# --------------------------------------------------------------------------- #
+# Long station lists are split so no provider rejects the request (0.8.0)
+# --------------------------------------------------------------------------- #
+
+from groundtrack.download import _station_groups
+
+
+def _rows(n, networks=("AA", "BB", "CC")):
+    return [{"network": networks[i % len(networks)], "station": f"S{i:04d}"} for i in range(n)]
+
+
+def test_station_groups_keeps_a_short_list_whole_and_in_order():
+    rows = _rows(10)
+    assert _station_groups(rows, limit=10) == [rows]
+
+
+def test_station_groups_splits_a_long_list_by_network():
+    rows = _rows(25)
+    groups = _station_groups(rows, limit=10)
+    assert [len({s["station"] for s in g}) for g in groups] == [10, 10, 5]
+    flat = [(s["network"], s["station"]) for g in groups for s in g]
+    assert sorted(flat) == sorted((s["network"], s["station"]) for s in rows)
+    assert len(flat) == len(set(flat))
+    assert flat == sorted(flat)                    # network-grouped
+
+
+def test_station_groups_counts_a_code_shared_by_two_networks_once():
+    rows = [{"network": "AA", "station": "X"}, {"network": "BB", "station": "X"}, {"network": "AA", "station": "Y"}]
+    assert _station_groups(rows, limit=2) == [rows]
+
+
+def _many_stations(n):
+    # n stations a few km off an equator track, all within the corridor
+    return [("N%d" % (i % 3), f"S{i:03d}", 0.2, 0.5 + 0.1 * i) for i in range(n)]
+
+
+class RecordingMDL(FakeMassDownloader):
+    calls = []
+
+    def download(self, domain, restrictions, **kw):
+        RecordingMDL.calls.append((restrictions.network, restrictions.station))
+        return super().download(domain, restrictions, **kw)
+
+
+def test_box_over_the_limit_is_downloaded_in_parts(tmp_path, monkeypatch, make_track):
+    RecordingMDL.calls = []
+    monkeypatch.setattr("groundtrack.download.MAX_STATIONS_PER_REQUEST", 4)
+    _patch_clients(monkeypatch, _many_stations(10), mdl=RecordingMDL)
+    track = make_track(lat=0.0, lon_step=0.5, n=40)
+
+    manifest = download_boxes([_request()], track, output_base=tmp_path, event_name="ev",
+                              providers=("TEST",), corridor_km=100.0, verbose=False)
+
+    assert len(RecordingMDL.calls) == 3
+    assert all(len(sta.split(",")) <= 4 for _, sta in RecordingMDL.calls)
+    requested = [c for _, sta in RecordingMDL.calls for c in sta.split(",")]
+    assert sorted(requested) == sorted(f"S{i:03d}" for i in range(10))
+    box = manifest["results"][0]
+    assert box["request_parts"] == 3
+    assert box["mseed_files"] == 10
+    assert box["claimed_not_downloaded"] == []
+    assert manifest["max_stations_per_request"] == 4
+
+
+def test_box_under_the_limit_is_one_request_as_before(tmp_path, monkeypatch, make_track):
+    RecordingMDL.calls = []
+    _patch_clients(monkeypatch, _many_stations(10), mdl=RecordingMDL)
+    track = make_track(lat=0.0, lon_step=0.5, n=40)
+
+    manifest = download_boxes([_request()], track, output_base=tmp_path, event_name="ev",
+                              providers=("TEST",), corridor_km=100.0, verbose=False)
+
+    assert RecordingMDL.calls == [("N0,N1,N2", ",".join(f"S{i:03d}" for i in range(10)))]
+    assert manifest["results"][0]["request_parts"] == 1
+
+
+def test_a_failing_part_releases_only_its_own_unwritten_claims(tmp_path, monkeypatch, make_track):
+    class SecondPartFails(FakeMassDownloader):
+        n = 0
+
+        def download(self, domain, restrictions, **kw):
+            SecondPartFails.n += 1
+            if SecondPartFails.n == 2:
+                raise RuntimeError("provider rejected the request")
+            return super().download(domain, restrictions, **kw)
+
+    monkeypatch.setattr("groundtrack.download.MAX_STATIONS_PER_REQUEST", 4)
+    _patch_clients(monkeypatch, _many_stations(10), mdl=SecondPartFails)
+    track = make_track(lat=0.0, lon_step=0.5, n=40)
+
+    manifest = download_boxes([_request()], track, output_base=tmp_path, event_name="ev",
+                              providers=("TEST",), corridor_km=100.0, verbose=False)
+
+    box = manifest["results"][0]
+    assert box["request_parts"] == 3
+    assert box["mseed_files"] == 6                         # parts 1 and 3
+    assert len(box["claimed_not_downloaded"]) == 4         # exactly part 2's stations
+    assert "provider rejected the request" in box["download_error"]
