@@ -53,7 +53,7 @@ This two-phase approach is the key efficiency win. By filtering stations before 
 Station Ownership Across Boxes
 ------------------------------
 
-Neighbouring boxes overlap in area, so a single physical station is frequently inside two or three of them. Downloading it once per box would fetch the same data repeatedly — on the Shenzhou-15 reference event that accounted for roughly one file in six.
+Neighbouring boxes overlap in area, so a single physical station is frequently inside two or three of them. Downloading it once per box would fetch the same data repeatedly; on the Shenzhou-15 reference event that accounted for roughly one file in six.
 
 Instead, each station is *claimed* by whichever box reaches it first and downloaded exactly once, over that box's own time window. Because consecutive boxes are only tens of seconds apart while their windows span many minutes, the windows overlap almost entirely, so a station is covered essentially as well by one box's window as by the union of every box it falls in — for far less data.
 
