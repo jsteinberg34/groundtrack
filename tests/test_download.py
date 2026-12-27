@@ -48,7 +48,7 @@ def test_make_mseed_storage_gates_on_approved(tmp_path):
     storage = _make_mseed_storage({("ZZ", "AAA")}, tmp_path)
     approved_path = storage("ZZ", "AAA", "", "HHZ", None, None)
     assert approved_path == str(tmp_path / "ZZ.AAA..HHZ.mseed")
-    assert storage("ZZ", "BBB", "", "HHZ", None, None) is None
+    assert storage("ZZ", "BBB", "", "HHZ", None, None) is True   # ObsPy: True = skip
 
 
 def _request(box_id="box_000"):
@@ -1632,3 +1632,29 @@ def test_a_failing_part_releases_only_its_own_unwritten_claims(tmp_path, monkeyp
     assert box["mseed_files"] == 6                         # parts 1 and 3
     assert len(box["claimed_not_downloaded"]) == 4         # exactly part 2's stations
     assert "provider rejected the request" in box["download_error"]
+
+
+def test_a_part_matching_another_parts_station_does_not_fail(tmp_path, monkeypatch, make_track):
+    """Network AA spans two parts, so part 2's network x station request also
+    matches AA stations claimed in part 1; those must be skipped, not crash it."""
+    stations = [("AA", "A1", 0.2, 1.0), ("AA", "A2", 0.2, 1.5), ("AA", "A3", 0.2, 2.0), ("AA", "X", 0.2, 2.5),
+                ("AA", "Z0", 0.2, 3.0), ("BB", "A3", 0.2, 3.5), ("BB", "B2", 0.2, 4.0), ("BB", "X", 0.2, 4.5)]
+    monkeypatch.setattr("groundtrack.download.MAX_STATIONS_PER_REQUEST", 4)
+    _patch_clients(monkeypatch, stations)
+    track = make_track(lat=0.0, lon_step=0.5, n=40)
+
+    manifest = download_boxes([_request()], track, output_base=tmp_path, event_name="ev",
+                              providers=("TEST",), corridor_km=100.0, verbose=False)
+
+    box = manifest["results"][0]
+    assert box["request_parts"] == 2
+    assert "download_error" not in box
+    assert box["claimed_not_downloaded"] == []
+    assert box["mseed_files"] == 8
+
+
+def test_storage_skips_unclaimed_stations_with_true(tmp_path):
+    from groundtrack.download import _make_mseed_storage
+    storage = _make_mseed_storage({("AA", "A1")}, tmp_path)
+    assert storage("AA", "X", "", "HHZ", None, None) is True
+    assert storage("AA", "A1", "", "HHZ", None, None).endswith("AA.A1..HHZ.mseed")

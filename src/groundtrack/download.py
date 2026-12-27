@@ -483,15 +483,20 @@ def _make_mseed_storage(approved_stations: set[tuple[str, str]], wav_dir: Path):
     Build a callable for MassDownloader's mseed_storage parameter.
 
     MassDownloader calls this once per channel/time-interval it considers
-    downloading. Returning a file path means "download here"; returning
-    None means "skip this station entirely."
+    downloading. Returning a file path means "download here"; returning True
+    means "skip this interval" (ObsPy marks it IGNORE and fetches neither its
+    waveform nor its StationXML). Anything else makes MassDownloader raise
+    TypeError and abandon the whole request, so a station this box did not
+    claim must get True, never None: ObsPy matches every requested network
+    against every requested station, so a request can return stations that
+    another box, or another part of this box, claimed.
 
     We use this to enforce the corridor distance filter: only stations
     that passed Phase 1 filtering are in approved_stations.
     """
     def storage(network, station, location, channel, starttime, endtime):
         if (network, station) not in approved_stations:
-            return None
+            return True
         loc = location if location else ""
         return str(wav_dir / f"{network}.{station}.{loc}.{channel}.mseed")
 
