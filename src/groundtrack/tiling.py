@@ -356,7 +356,7 @@ def corridor_box_bounds(track, first_index, last_index, corridor_km):
 def track_to_box_windows(
     track,
     chunk_km=300.0,
-    overlap_km=50.0,
+    overlap_km=0.0,
     corridor_km=DEFAULT_CORRIDOR_KM,
     pre_pad_minutes=2,
     post_pad_minutes=None,

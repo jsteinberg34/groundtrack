@@ -235,3 +235,26 @@ def test_corridor_box_bounds_single_point_stretch():
     track = synth(10, 20, 45, 100)
     lat_min, lat_max, lon_min, lon_max = corridor_box_bounds(track, 3, 3, D_KM)
     assert lat_min < track[3].lat < lat_max and lon_min < track[3].lon < lon_max
+
+
+def test_default_boxes_share_only_the_joining_track_point():
+    track = synth(10, 20, 45)
+    windows = track_to_box_windows(track, corridor_km=D_KM, skip_ocean=False)
+    assert len(windows) > 3
+    for a, b in zip(windows, windows[1:]):
+        assert b.first_track_index == a.last_track_index
+
+
+def test_positive_overlap_still_shares_track():
+    track = synth(10, 20, 45)
+    windows = track_to_box_windows(track, overlap_km=50.0, corridor_km=D_KM, skip_ocean=False)
+    for a, b in zip(windows, windows[1:]):
+        shared_km = (a.last_track_index - b.first_track_index) * 7.4
+        assert 40.0 <= shared_km <= 60.0
+
+
+def test_run_pipeline_defaults_to_zero_overlap():
+    import inspect
+    from groundtrack.pipeline import run_pipeline
+    assert inspect.signature(run_pipeline).parameters["overlap_km"].default == 0.0
+    assert inspect.signature(track_to_box_windows).parameters["overlap_km"].default == 0.0
