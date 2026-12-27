@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import functools
+import http.client
 import json
+import socket
 import threading
+import urllib.request
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -226,6 +229,77 @@ def _split_obtainable(
 # is not a measured threshold. Raising it is a deliberate act; see
 # download_boxes().
 MAX_WORKERS_CAP = 10
+
+
+# Longest wait, in seconds, to open a connection to one address of a provider.
+# A provider host can resolve to several addresses; when one never answers,
+# the operating system gives up only after its own limit (75 s on macOS), and
+# every request that tries it waits that long before reaching a working
+# address. That stalled every slow benchmark run on 2026-12-27 (NRCAN). Past
+# this limit the next address is tried. Only connecting is limited: once
+# connected, a reply may take as long as the client's own timeout (ObsPy's
+# 120 s), so a slow but working server is never cut off.
+CONNECT_TIMEOUT_S = 10.0
+
+
+def _connect_limited(connection_cls):
+    """An http.client connection class whose connect step gives up after CONNECT_TIMEOUT_S per address."""
+
+    class Limited(connection_cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+
+            def create(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, **kw):
+                # socket.create_connection tries each address the host resolves
+                # to, each with this timeout, so a dead one costs at most it.
+                sock = socket.create_connection(address, CONNECT_TIMEOUT_S, source_address, **kw)
+                # Then reads use the client's own timeout, unchanged.
+                sock.settimeout(None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout)
+                return sock
+
+            self._create_connection = create
+
+    Limited.__name__ = f"ConnectLimited{connection_cls.__name__}"
+    return Limited
+
+
+_LimitedHTTPConnection = _connect_limited(http.client.HTTPConnection)
+_LimitedHTTPSConnection = _connect_limited(http.client.HTTPSConnection)
+
+
+class _LimitedHTTPHandler(urllib.request.HTTPHandler):
+    handler_order = 499            # ahead of urllib's default HTTPHandler (500)
+
+    def http_open(self, req):
+        return self.do_open(_LimitedHTTPConnection, req)
+
+
+class _LimitedHTTPSHandler(urllib.request.HTTPSHandler):
+    handler_order = 499            # ahead of urllib's default HTTPSHandler (500)
+
+    def https_open(self, req):
+        return self.do_open(_LimitedHTTPSConnection, req, context=self._context)
+
+
+def _new_client(provider_name: str):
+    """
+    Build an FDSN client whose connections give up on a dead address after
+    CONNECT_TIMEOUT_S.
+
+    Service discovery is deferred until the limited handlers are installed, so
+    discovery's own requests get the same limit. Every later request (station
+    queries, MassDownloader's availability, waveform and StationXML requests)
+    goes through the client's opener and so does too.
+    """
+    client = Client(provider_name, _discover_services=False)
+    opener = getattr(client, "_url_opener", None)
+    if opener is not None:
+        opener.add_handler(_LimitedHTTPHandler())
+        opener.add_handler(_LimitedHTTPSHandler())
+    discover = getattr(client, "_discover_services", None)
+    if callable(discover):
+        discover()
+    return client
 
 
 # Most station codes one download request may carry. MassDownloader sends a
@@ -860,7 +934,7 @@ def download_boxes(
     permits_by_server: dict[str, threading.BoundedSemaphore] = {}
     for provider_name in provider_names:
         try:
-            client = Client(provider_name)
+            client = _new_client(provider_name)
             server = getattr(client, "base_url", None) or provider_name
             permits = permits_by_server.setdefault(
                 server, threading.BoundedSemaphore(PROVIDER_CONCURRENCY_LIMIT)

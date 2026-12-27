@@ -137,7 +137,7 @@ def test_real_geometry_downloads_each_station_at_most_once(
 
     stations = _stations_on_track(track)
     monkeypatch.setattr(
-        "groundtrack.download.Client", lambda name: FakeFDSNClient(stations)
+        "groundtrack.download.Client", lambda name, **kw: FakeFDSNClient(stations)
     )
     monkeypatch.setattr("groundtrack.download.MassDownloader", FakeMassDownloader)
 
@@ -177,7 +177,7 @@ def test_real_geometry_station_set_matches_across_concurrency(
     stations = _stations_on_track(track)
 
     monkeypatch.setattr(
-        "groundtrack.download.Client", lambda name: FakeFDSNClient(stations)
+        "groundtrack.download.Client", lambda name, **kw: FakeFDSNClient(stations)
     )
     monkeypatch.setattr("groundtrack.download.MassDownloader", FakeMassDownloader)
 

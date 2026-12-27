@@ -100,7 +100,7 @@ def test_query_provider_raises_on_generic_error(tmp_path):
 
 def _patch_clients(monkeypatch, stations, mdl=FakeMassDownloader):
     monkeypatch.setattr(
-        "groundtrack.download.Client", lambda name: FakeFDSNClient(stations)
+        "groundtrack.download.Client", lambda name, **kw: FakeFDSNClient(stations)
     )
     monkeypatch.setattr("groundtrack.download.MassDownloader", mdl)
 
@@ -185,7 +185,7 @@ def test_download_boxes_all_stations_rejected(tmp_path, monkeypatch, make_track)
 
 
 def test_download_boxes_tolerates_client_init_failure(tmp_path, monkeypatch, make_track):
-    def _raising_client(name):
+    def _raising_client(name, **kw):
         raise RuntimeError("provider down")
 
     monkeypatch.setattr("groundtrack.download.Client", _raising_client)
@@ -212,7 +212,7 @@ def test_download_boxes_tolerates_get_stations_errors(tmp_path, monkeypatch, mak
         def get_stations(self, **kwargs):
             raise error
 
-    monkeypatch.setattr("groundtrack.download.Client", lambda name: RaisingClient())
+    monkeypatch.setattr("groundtrack.download.Client", lambda name, **kw: RaisingClient())
     monkeypatch.setattr("groundtrack.download.MassDownloader", FakeMassDownloader)
     track = make_track(lat=0.0, lon_step=0.5, n=40)
 
@@ -776,7 +776,7 @@ def _patch_per_provider(monkeypatch, stations_by_provider, mdl=FakeMassDownloade
     """
     monkeypatch.setattr(
         "groundtrack.download.Client",
-        lambda name: FakeFDSNClient(stations_by_provider.get(name, [])),
+        lambda name, **kw: FakeFDSNClient(stations_by_provider.get(name, [])),
     )
     monkeypatch.setattr("groundtrack.download.MassDownloader", mdl)
 
@@ -936,7 +936,7 @@ def test_provider_that_fails_to_initialize_is_not_reported_as_queried(
     client could not be built is absent from providers_queried rather than
     silently listed alongside the ones that were actually reached.
     """
-    def flaky(name):
+    def flaky(name, **kw):
         if name == "NCEDC":
             raise RuntimeError("simulated init failure")
         return FakeFDSNClient(SHARED_STATIONS)
@@ -1318,7 +1318,7 @@ class _ThreadedMassDownloader(FakeMassDownloader):
 def _patch_counting_clients(monkeypatch, recorder):
     monkeypatch.setattr(
         "groundtrack.download.Client",
-        lambda name: _CountingClient(SHARED_STATIONS, recorder),
+        lambda name, **kw: _CountingClient(SHARED_STATIONS, recorder),
     )
     monkeypatch.setattr("groundtrack.download.MassDownloader", _ThreadedMassDownloader)
 
@@ -1429,7 +1429,7 @@ def test_providers_on_one_server_share_the_limit(tmp_path, monkeypatch, make_tra
 
     recorder = _PeakRecorder()
 
-    def same_server(name):
+    def same_server(name, **kw):
         client = _CountingClient(SHARED_STATIONS, recorder)
         client.base_url = "https://service.example.org"
         return client
