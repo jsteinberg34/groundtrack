@@ -7,6 +7,7 @@ import socket
 import threading
 import urllib.request
 import warnings
+from urllib.parse import quote_plus
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -302,13 +303,24 @@ def _new_client(provider_name: str):
     return client
 
 
-# Most station codes one download request may carry. MassDownloader sends a
-# box's claimed stations as one comma-separated station= list in a GET, and
-# some providers reject long lists: KNMI and ORFEUS answered HTTP 403 above
-# 264 codes (1,353 characters OK, 1,393 rejected; measured 2026-10-05), and
-# MassDownloader then skips that provider for the whole box without failing
-# the run. A box claiming more is downloaded in parts of at most this many.
-MAX_STATIONS_PER_REQUEST = 200
+# Longest availability URL one download request may send, in bytes.
+# MassDownloader asks each provider for availability with a GET whose station=
+# and network= values list every code in the request, and providers reject a
+# URL past their own length limit: KNMI and ORFEUS at about 2.2 KB (HTTP 403,
+# reported by ObsPy as "Authentication failed"), EPOSFR about 4.1 KB (414),
+# EarthScope about 7 KB (400), AUSPASS about 8.2 KB (414). MassDownloader then
+# skips that provider for the whole box without failing the run. The FDSN web
+# service specification caps request URIs at 2000 bytes, so a box whose
+# estimated URL is longer is downloaded in parts that each fit.
+MAX_REQUEST_URL_BYTES = 2000
+
+# Bytes of an availability URL other than its network= and station= values.
+# Measured with ObsPy 1.5.0's own URL builder for every provider in INVENTORY
+# plus EARTHSCOPE: the longest (LMU) is 336 bytes with 19-character float
+# bounds. The 400 used here also covers the longest float ObsPy can print
+# (23 characters per bound, +16) and a base URL up to 48 bytes longer than
+# LMU's, so the estimate is never below the real URL.
+_URL_FIXED_OVERHEAD_BYTES = 400
 
 
 # Every client method a run uses to reach a provider: get_stations for the
@@ -428,27 +440,40 @@ def _claim_stations(kept_stations, claimed: set, claim_lock) -> list[dict]:
     return mine
 
 
-def _station_groups(stations, limit: int | None = None) -> list[list[dict]]:
-    """
-    Split a box's claimed stations into parts small enough for any provider.
+def _request_url_bytes(networks, codes) -> int:
+    """Estimated availability URL length for one request, never below the real one."""
+    return (
+        _URL_FIXED_OVERHEAD_BYTES
+        + len(quote_plus(",".join(sorted(networks))))
+        + len(quote_plus(",".join(sorted(codes))))
+    )
 
-    A box at or under the limit stays one part, so it is requested exactly as
-    before. Larger boxes are sorted by network and station and cut into
-    consecutive parts, so each part's network= list stays short too: ObsPy
-    matches every listed network against every listed station, and fewer
-    networks per part means fewer matches the box never claimed.
+
+def _station_groups(stations, budget: int | None = None) -> list[list[dict]]:
     """
-    limit = MAX_STATIONS_PER_REQUEST if limit is None else limit
+    Split a box's claimed stations into parts whose request URL any provider accepts.
+
+    A box whose whole list fits the budget stays one part, so it is requested
+    exactly as before. Larger boxes are sorted by network and station and cut
+    into consecutive parts, a new part starting whenever the next station would
+    push the estimated URL over the budget. Sorting keeps each part's network=
+    list short too: ObsPy matches every listed network against every listed
+    station, and fewer networks per part means fewer matches the box never
+    claimed. A single station too long for the budget on its own still gets
+    its own part.
+    """
+    budget = MAX_REQUEST_URL_BYTES if budget is None else budget
     stations = list(stations)
-    if len({s["station"] for s in stations}) <= limit:
+    if _request_url_bytes({s["network"] for s in stations}, {s["station"] for s in stations}) <= budget:
         return [stations]
     ordered = sorted(stations, key=lambda s: (s["network"], s["station"]))
-    groups, current, codes = [], [], set()
+    groups, current, nets, codes = [], [], set(), set()
     for s in ordered:
-        if s["station"] not in codes and len(codes) == limit:
+        if current and _request_url_bytes(nets | {s["network"]}, codes | {s["station"]}) > budget:
             groups.append(current)
-            current, codes = [], set()
+            current, nets, codes = [], set(), set()
         current.append(s)
+        nets.add(s["network"])
         codes.add(s["station"])
     groups.append(current)
     return groups
@@ -773,7 +798,8 @@ def _process_one_box(
             req, box_providers, auto=auto_selection
         ),
         # How many download requests the box was sent in (1 unless its claimed
-        # list was longer than MAX_STATIONS_PER_REQUEST; 0 if it claimed none).
+        # list would make a URL longer than MAX_REQUEST_URL_BYTES; 0 if it
+        # claimed none).
         "request_parts": len(groups),
         "mseed_files": new_mseed,
         "stationxml_files": new_xml,
@@ -1092,7 +1118,7 @@ def download_boxes(
         "max_workers": n_workers,
         "threads_per_client": threads_per_client,
         "provider_concurrency_limit": PROVIDER_CONCURRENCY_LIMIT,
-        "max_stations_per_request": MAX_STATIONS_PER_REQUEST,
+        "max_request_url_bytes": MAX_REQUEST_URL_BYTES,
         # Distinct stations this run took ownership of. Not every claim yields a
         # file -- a provider can decline an individual station without raising --
         # so per-box "claimed_not_downloaded" records the shortfall.

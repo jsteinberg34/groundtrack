@@ -1538,31 +1538,107 @@ def test_run_pipeline_and_download_boxes_share_the_location_default():
 # Long station lists are split so no provider rejects the request (0.8.0)
 # --------------------------------------------------------------------------- #
 
-from groundtrack.download import _station_groups
+from groundtrack.download import _URL_FIXED_OVERHEAD_BYTES, _request_url_bytes, _station_groups
 
 
 def _rows(n, networks=("AA", "BB", "CC")):
     return [{"network": networks[i % len(networks)], "station": f"S{i:04d}"} for i in range(n)]
 
 
-def test_station_groups_keeps_a_short_list_whole_and_in_order():
-    rows = _rows(10)
-    assert _station_groups(rows, limit=10) == [rows]
+def _budget(extra):
+    """A URL budget leaving `extra` bytes for the encoded network= and station= values."""
+    return _URL_FIXED_OVERHEAD_BYTES + extra
+
+
+def _estimate(group):
+    return _request_url_bytes({s["network"] for s in group}, {s["station"] for s in group})
+
+
+def test_station_groups_keeps_a_list_that_fits_whole_and_in_order():
+    rows = _rows(150)
+    assert _estimate(rows) <= 2000
+    assert _station_groups(rows) == [rows]          # same list, same order, one request
 
 
 def test_station_groups_splits_a_long_list_by_network():
     rows = _rows(25)
-    groups = _station_groups(rows, limit=10)
-    assert [len({s["station"] for s in g}) for g in groups] == [10, 10, 5]
+    # 10 five-character codes plus 9 encoded commas (%2C) is 77 bytes, and one network 2.
+    groups = _station_groups(rows, budget=_budget(79))
+    assert [len({s["station"] for s in g}) for g in groups] == [9, 9, 7]
     flat = [(s["network"], s["station"]) for g in groups for s in g]
     assert sorted(flat) == sorted((s["network"], s["station"]) for s in rows)
     assert len(flat) == len(set(flat))
     assert flat == sorted(flat)                    # network-grouped
+    assert all(_estimate(g) <= _budget(79) for g in groups)
+
+
+@pytest.mark.parametrize("code_len, max_codes", [(3, 266), (5, 200)])
+def test_station_groups_respects_the_budget_for_short_and_long_codes(code_len, max_codes):
+    rows = [{"network": "XX", "station": f"{i:0{code_len}d}"} for i in range(900)]
+    groups = _station_groups(rows)
+    # Short codes fit more per request than long ones.
+    assert max(len(g) for g in groups) == max_codes
+    assert all(_estimate(g) <= 2000 for g in groups)
+    # Each cut was forced: the next station would not have fit.
+    for g, nxt in zip(groups, groups[1:]):
+        assert _estimate(g + nxt[:1]) > 2000
+    assert sum(len(g) for g in groups) == len(rows)
+
+
+def test_station_groups_counts_many_networks_against_the_budget():
+    nets = tuple(f"N{i:02d}" for i in range(60))
+    rows = [{"network": nets[i % 60], "station": f"S{i:04d}"} for i in range(400)]
+    groups = _station_groups(rows)
+    assert len(groups) > 1
+    assert all(_estimate(g) <= 2000 for g in groups)
+    assert sorted((s["network"], s["station"]) for g in groups for s in g) == \
+        sorted((s["network"], s["station"]) for s in rows)
+
+
+def test_station_groups_gives_an_oversized_station_its_own_part():
+    rows = [{"network": "AA", "station": "A"}, {"network": "AA", "station": "B"}]
+    assert _station_groups(rows, budget=_budget(1)) == [[rows[0]], [rows[1]]]
 
 
 def test_station_groups_counts_a_code_shared_by_two_networks_once():
     rows = [{"network": "AA", "station": "X"}, {"network": "BB", "station": "X"}, {"network": "AA", "station": "Y"}]
-    assert _station_groups(rows, limit=2) == [rows]
+    # "AA%2CBB" is 7 bytes and "X%2CY" 5.
+    assert _station_groups(rows, budget=_budget(12)) == [rows]
+
+
+def test_url_estimate_is_never_below_the_url_obspy_builds(monkeypatch):
+    """Build the availability URL MassDownloader would send, offline, for every
+    provider a box can query, and check the estimate is at least its length."""
+    from obspy import UTCDateTime
+    from obspy.clients.fdsn import Client
+    from obspy.clients.fdsn.mass_downloader import RectangularDomain
+    from groundtrack.providers import INVENTORY
+
+    def no_network(*a, **k):
+        raise AssertionError("this test must not touch the network")
+    monkeypatch.setattr("socket.socket.connect", no_network)
+
+    group = _rows(150, networks=("AA", "BBB", "C1", "XYZ12"))
+    networks = ",".join(sorted({s["network"] for s in group}))
+    codes = ",".join(sorted({s["station"] for s in group}))
+    # Bounds with as many digits as Python prints for a float.
+    domain = RectangularDomain(minlatitude=-12.123456789012345, maxlatitude=-11.987654321098765,
+                               minlongitude=-179.12345678901234, maxlongitude=-178.98765432109876)
+    for name in sorted(INVENTORY | {"EARTHSCOPE"}):
+        client = Client(name, _discover_services=False)
+        urls = []
+
+        def capture(url, *a, **k):
+            urls.append(url)
+            raise KeyError("captured")
+        client._download = capture
+        args = dict(network=networks, station=codes, location=None, channel=None,
+                    starttime=UTCDateTime("2024-04-02T08:27:00"), endtime=UTCDateTime("2024-04-02T09:45:00"),
+                    level="channel", matchtimeseries=True, format="text")
+        args.update(domain.get_query_parameters())
+        with pytest.raises(KeyError):
+            client.get_stations(**args)
+        assert len(urls[0].encode()) <= _estimate(group), name
 
 
 def _many_stations(n):
@@ -1580,7 +1656,8 @@ class RecordingMDL(FakeMassDownloader):
 
 def test_box_over_the_limit_is_downloaded_in_parts(tmp_path, monkeypatch, make_track):
     RecordingMDL.calls = []
-    monkeypatch.setattr("groundtrack.download.MAX_STATIONS_PER_REQUEST", 4)
+    # Room for four 4-character codes and two networks ("N0%2CN1").
+    monkeypatch.setattr("groundtrack.download.MAX_REQUEST_URL_BYTES", _budget(32))
     _patch_clients(monkeypatch, _many_stations(10), mdl=RecordingMDL)
     track = make_track(lat=0.0, lon_step=0.5, n=40)
 
@@ -1595,7 +1672,9 @@ def test_box_over_the_limit_is_downloaded_in_parts(tmp_path, monkeypatch, make_t
     assert box["request_parts"] == 3
     assert box["mseed_files"] == 10
     assert box["claimed_not_downloaded"] == []
-    assert manifest["max_stations_per_request"] == 4
+    assert all(_request_url_bytes(net.split(","), sta.split(",")) <= _budget(32)
+               for net, sta in RecordingMDL.calls)
+    assert manifest["max_request_url_bytes"] == _budget(32)
 
 
 def test_box_under_the_limit_is_one_request_as_before(tmp_path, monkeypatch, make_track):
@@ -1620,7 +1699,7 @@ def test_a_failing_part_releases_only_its_own_unwritten_claims(tmp_path, monkeyp
                 raise RuntimeError("provider rejected the request")
             return super().download(domain, restrictions, **kw)
 
-    monkeypatch.setattr("groundtrack.download.MAX_STATIONS_PER_REQUEST", 4)
+    monkeypatch.setattr("groundtrack.download.MAX_REQUEST_URL_BYTES", _budget(32))
     _patch_clients(monkeypatch, _many_stations(10), mdl=SecondPartFails)
     track = make_track(lat=0.0, lon_step=0.5, n=40)
 
@@ -1639,7 +1718,8 @@ def test_a_part_matching_another_parts_station_does_not_fail(tmp_path, monkeypat
     matches AA stations claimed in part 1; those must be skipped, not crash it."""
     stations = [("AA", "A1", 0.2, 1.0), ("AA", "A2", 0.2, 1.5), ("AA", "A3", 0.2, 2.0), ("AA", "X", 0.2, 2.5),
                 ("AA", "Z0", 0.2, 3.0), ("BB", "A3", 0.2, 3.5), ("BB", "B2", 0.2, 4.0), ("BB", "X", 0.2, 4.5)]
-    monkeypatch.setattr("groundtrack.download.MAX_STATIONS_PER_REQUEST", 4)
+    # Part 1 is AA's first four codes; part 2 (AA,BB x Z0,A3,B2) also matches AA.A3.
+    monkeypatch.setattr("groundtrack.download.MAX_REQUEST_URL_BYTES", _budget(20))
     _patch_clients(monkeypatch, stations)
     track = make_track(lat=0.0, lon_step=0.5, n=40)
 
@@ -1647,10 +1727,69 @@ def test_a_part_matching_another_parts_station_does_not_fail(tmp_path, monkeypat
                               providers=("TEST",), corridor_km=100.0, verbose=False)
 
     box = manifest["results"][0]
-    assert box["request_parts"] == 2
+    assert box["request_parts"] == 3
     assert "download_error" not in box
     assert box["claimed_not_downloaded"] == []
     assert box["mseed_files"] == 8
+
+
+def test_overlapping_boxes_split_in_parts_download_each_station_once(tmp_path, monkeypatch, make_track):
+    """Two overlapping boxes, both split into parts: every station is downloaded
+    under exactly one box, the one that claimed it, and every part asks for its
+    own box's time window."""
+    from obspy import UTCDateTime
+
+    class BoundedClient(FakeFDSNClient):
+        def get_stations(self, **kw):
+            return FakeFDSNClient(
+                [s for s in self._stations
+                 if kw["minlatitude"] <= s[2] <= kw["maxlatitude"]
+                 and kw["minlongitude"] <= s[3] <= kw["maxlongitude"]]
+            ).get_stations(**kw)
+
+    calls = []
+
+    class PartRecorder(FakeMassDownloader):
+        def download(self, domain, restrictions, **kw):
+            calls.append((domain.minlongitude, restrictions.station,
+                          restrictions.starttime, restrictions.endtime))
+            return super().download(domain, restrictions, **kw)
+
+    stations = [("N%d" % (i % 3), f"S{i:03d}", 0.2, 0.5 + 0.5 * i) for i in range(28)]   # lon 0.5..14.0
+    monkeypatch.setattr("groundtrack.download.Client", lambda name, **kw: BoundedClient(stations))
+    monkeypatch.setattr("groundtrack.download.MassDownloader", PartRecorder)
+    monkeypatch.setattr("groundtrack.download.MAX_REQUEST_URL_BYTES", _budget(32))
+
+    first = _request("box_000")
+    second = dict(_request("box_001"), lon_min=5.0, lon_max=15.0,
+                  t_start_utc=datetime(2020, 1, 1, 0, 5, 0, tzinfo=timezone.utc),
+                  t_end_utc=datetime(2020, 1, 1, 0, 15, 0, tzinfo=timezone.utc))
+    track = make_track(lat=0.0, lon_step=0.5, n=40)
+
+    manifest = download_boxes([first, second], track, output_base=tmp_path, event_name="ev",
+                              providers=("TEST",), corridor_km=100.0, verbose=False, max_workers=1)
+
+    windows = {0.0: first, 5.0: second}
+    assert {lon for lon, *_ in calls} == {0.0, 5.0}
+    for lon, _, start, end in calls:
+        assert start == UTCDateTime(windows[lon]["t_start_utc"])
+        assert end == UTCDateTime(windows[lon]["t_end_utc"])
+
+    # box_000 reaches the stations up to lon 10 first; box_001 gets only the rest.
+    expected = {f"S{i:03d}": ("box_000" if 0.5 + 0.5 * i <= 10.0 else "box_001") for i in range(28)}
+    on_disk = _downloaded_station_set(tmp_path / "ev" / "boxes")
+    assert sorted(sta for _, sta in on_disk) == sorted(expected)          # each station exactly once
+    assert {sta: box for box, sta in on_disk} == expected
+    for lon, codes, *_ in calls:
+        box = "box_000" if lon == 0.0 else "box_001"
+        assert all(expected[c] == box for c in codes.split(","))
+
+    by_id = {b["box_id"]: b for b in manifest["results"]}
+    assert by_id["box_000"]["claimed_station_count"] == 20
+    assert by_id["box_001"]["claimed_station_count"] == 8
+    assert by_id["box_000"]["request_parts"] > 1 and by_id["box_001"]["request_parts"] > 1
+    assert by_id["box_000"]["mseed_files"] == 20 and by_id["box_001"]["mseed_files"] == 8
+    assert all(b["claimed_not_downloaded"] == [] for b in by_id.values())
 
 
 def test_storage_skips_unclaimed_stations_with_true(tmp_path):
