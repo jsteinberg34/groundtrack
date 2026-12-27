@@ -965,3 +965,41 @@ def test_empty_tle_string_is_refused_clearly(tmp_path, no_login, empty):
     with pytest.raises(ValueError, match="empty string"):
         _build(tmp_path, tle=empty)
 
+
+def test_failed_logout_still_closes_the_connection():
+    class Connection:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Client:
+        def __init__(self):
+            self.client = Connection()
+
+        def close(self):                            # spacetrack logs out first, then closes
+            raise ConnectionError("logout timed out")
+
+    client = Client()
+    lazy = track._LazySpaceTrackClient(username=None, password=None)
+    lazy.__dict__["_client"] = client
+
+    lazy.close()
+
+    assert client.client.closed is True
+
+
+def test_failed_logout_and_failed_close_are_both_swallowed():
+    class Broken:
+        def close(self):
+            raise OSError("closed already")
+
+    class Client:
+        client = Broken()
+
+        def close(self):
+            raise ConnectionError("logout timed out")
+
+    lazy = track._LazySpaceTrackClient(username=None, password=None)
+    lazy.__dict__["_client"] = Client()
+    lazy.close()

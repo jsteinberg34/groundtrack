@@ -92,8 +92,14 @@ class _LazySpaceTrackClient:
             close()
         except Exception:
             # The TLE is already in hand; a failed logout must not lose it.
-            # Unclosed, the connection would still be reclaimed at exit.
-            pass
+            # SpaceTrackClient.close() logs out before closing its connection,
+            # so after a failed logout close the connection directly.
+            connection = getattr(client, "client", None)
+            try:
+                if connection is not None:
+                    connection.close()
+            except Exception:
+                pass
 
     def __getattr__(self, name):
         # Only reached for attributes not set in __init__, i.e. client methods.
