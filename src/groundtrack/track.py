@@ -270,12 +270,18 @@ def _read_supplied_tle(tle, norad_id: int) -> tuple[str, str]:
         if not (line1.startswith("1 ") and line2.startswith("2 ")):
             raise ValueError("In tle=(line1, line2), line 1 must start with '1 ' and line 2 with '2 '.")
     elif isinstance(tle, (str, os.PathLike)):
-        looks_like_text = isinstance(tle, str) and ("\n" in tle or tle.lstrip().startswith("1 "))
-        if looks_like_text and not Path(tle).is_file():
-            raise ValueError(
-                "tle looks like TLE text in one string; pass tle=(line1, line2) or a file path."
-            )
-        path = Path(tle)
+        if isinstance(tle, str) and not tle.strip():
+            raise ValueError("tle is an empty string; pass tle=(line1, line2) or a file path.")
+        path = Path(tle).expanduser()
+        if isinstance(tle, str) and ("\n" in tle or tle.lstrip().startswith("1 ")):
+            try:
+                is_file = "\n" not in tle and path.is_file()
+            except OSError:              # e.g. a long block of text: "file name too long"
+                is_file = False
+            if not is_file:
+                raise ValueError(
+                    "tle looks like TLE text in one string; pass tle=(line1, line2) or a file path."
+                )
         # utf-8-sig drops the byte-order mark some editors (e.g. Notepad) write.
         pairs = _all_tle_pairs(path.read_text(encoding="utf-8-sig", errors="replace"))
 

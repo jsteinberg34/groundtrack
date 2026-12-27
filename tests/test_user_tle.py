@@ -918,3 +918,50 @@ def test_file_with_a_copy_damaged_in_its_elements_names_the_damage(tmp_path, she
 
     with pytest.raises(ValueError, match="holds 2 .*1 fail the checksum"):
         _build(tmp_path / "cache", tle=source, save_tle=False)
+
+
+# --------------------------------------------------------------------------- #
+# Final-review edge cases
+# --------------------------------------------------------------------------- #
+
+def test_several_tles_in_one_string_get_the_documented_error(tmp_path, shenzhou15_tle, no_login):
+    block = "\n".join([*shenzhou15_tle] * 3)          # well past the 255-character name limit
+    assert len(block) > 300
+
+    with pytest.raises(ValueError, match="looks like TLE text in one string"):
+        _build(tmp_path, tle=block)
+
+
+def test_long_tle_text_on_one_line_gets_the_documented_error(tmp_path, shenzhou15_tle, no_login):
+    # No newline, so the path is checked; the name is too long, which raises OSError.
+    one_line = "   ".join([*shenzhou15_tle] * 3)
+    assert len(one_line) > 300 and "\n" not in one_line
+
+    with pytest.raises(ValueError, match="looks like TLE text in one string"):
+        _build(tmp_path, tle=one_line)
+
+
+def test_relative_file_name_starting_like_a_tle_line_is_read(tmp_path, shenzhou15_tle, no_login,
+                                                             monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "1 export.tle").write_text("\n".join(shenzhou15_tle) + "\n", encoding="utf-8")
+
+    result = _build(tmp_path / "cache", tle="1 export.tle", save_tle=False)
+
+    assert result["line1"] == shenzhou15_tle[0]
+
+
+def test_tle_path_with_a_tilde_is_expanded(tmp_path, shenzhou15_tle, no_login, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "sz15.tle").write_text("\n".join(shenzhou15_tle) + "\n", encoding="utf-8")
+
+    result = _build(tmp_path / "cache", tle="~/sz15.tle", save_tle=False)
+
+    assert result["line1"] == shenzhou15_tle[0]
+
+
+@pytest.mark.parametrize("empty", ["", "   "])
+def test_empty_tle_string_is_refused_clearly(tmp_path, no_login, empty):
+    with pytest.raises(ValueError, match="empty string"):
+        _build(tmp_path, tle=empty)
+
