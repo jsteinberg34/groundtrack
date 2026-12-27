@@ -1,7 +1,7 @@
 Changelog
 =========
 
-0.7.0 (2026-12-24)
+0.7.0 (2026-12-26)
 ------------------
 
 - **Supply a TLE yourself with** ``tle=``. ``run_pipeline`` and ``build_track_from_norad`` accept ``tle=(line1, line2)`` or a path to a file holding one TLE for the object. It is checked (format, checksums, catalog number equal to ``norad_id``), then used exactly: the cache is not searched for a TLE and Space-Track is never contacted, so no credentials are needed. This is now the preferred way to supply a TLE; files saved in the cache by hand keep working.
