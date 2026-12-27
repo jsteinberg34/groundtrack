@@ -36,7 +36,8 @@ def _parse_utc(t: str | datetime) -> datetime:
     have datetime objects can pass those through unchanged.
     """
     if isinstance(t, str):
-        return datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone(timezone.utc)
+        # A string with no offset is UTC, as a naive datetime is below.
+        t = datetime.fromisoformat(t.replace("Z", "+00:00"))
     if t.tzinfo is None:
         return t.replace(tzinfo=timezone.utc)
     return t.astimezone(timezone.utc)

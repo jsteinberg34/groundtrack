@@ -212,3 +212,20 @@ def test_positional_calls_still_work(tmp_path, monkeypatch, shenzhou15_tle):
         tmp_path / "out", "ev", 7, 1,
     )
     assert pipeline_result["track"]["line1"] == shenzhou15_tle[0]
+
+
+def test_parse_utc_iso_string_without_offset_is_utc_not_local(monkeypatch):
+    # Off UTC, the old code read the string as local time (US Central: 13:40Z).
+    import time
+    if not hasattr(time, "tzset"):
+        import pytest
+        pytest.skip("time.tzset is not available on this platform")
+    monkeypatch.setenv("TZ", "America/Chicago")
+    time.tzset()
+    try:
+        assert _parse_utc("2024-04-02T08:40:00") == EXPECTED
+        assert _parse_utc("2024-04-02T10:40:00+02:00") == EXPECTED
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
