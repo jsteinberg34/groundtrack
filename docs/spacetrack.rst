@@ -113,7 +113,7 @@ Which TLE a run used
 - ``tle_epoch_utc``: the TLE's epoch;
 - ``tle_age_hours``: the analysis start minus that epoch, in hours (negative if the TLE is from after the start);
 - ``tle_origin``: ``space-track`` (from a Space-Track request), ``user`` (passed with ``tle=``, now or in an earlier run) or ``manual`` (any other file in the cache);
-- ``tle_from_cache``: whether it was read from the cache in this call.
+- ``tle_from_cache``: whether it was read from the cache in this call. This includes a supplied TLE that matched one already saved, whose saved copy is then used.
 
 ``run_pipeline`` writes the same, with the selection mode and the groundtrack version, to ``<output_dir>/<event_name>/track_metadata.json`` before downloading, and prints the epoch, age and origin when ``verbose`` is on. To rerun with exactly the same TLE:
 
@@ -123,7 +123,7 @@ Which TLE a run used
    m = json.load(open("data/outputs/shenzhou15_reentry/track_metadata.json"))
    run_pipeline(..., tle=(m["line1"], m["line2"]), save_tle=False)
 
-When changing the TLE or the window, use a new ``event_name``: boxes already downloaded in a run folder are skipped, so their waveforms would come from the earlier track.
+When changing the TLE or the window, use a new ``event_name``: boxes already downloaded in a run folder are skipped, so their waveforms would come from the earlier track. groundtrack enforces this with a ``ValueError`` when the folder's ``track_metadata.json`` disagrees with the run. A different window or ``step_seconds``, or a record that cannot be read, is refused before any TLE is looked up or requested. A different TLE is refused once the TLE is known, before a supplied TLE is saved, the record is written or anything is downloaded; a TLE requested from Space-Track for that run is cached by then, so rerunning under a new ``event_name`` sends no second request. This applies with ``overwrite_existing=True`` too, since boxes the new track no longer covers would stay in the folder. Rerunning with the same TLE (or a copy differing only in element-set number) and window, for example to resume, works as before. A record written by ``build_track_from_norad`` before 0.7.0 from a naive start or end on a machine not set to UTC names a shifted window and is refused; use a new ``event_name`` for it.
 
 A ``TLEAgeWarning`` is emitted when the TLE's epoch is more than 24 hours from the analysis start, before or after. Among 317 re-entries in 2025, the TLE groundtrack picked was more than 24 hours from the window start in 8 cases (2.5%). Replacing it with the TLE issued before it moved the ground track by a median 48 km and 2.5 minutes when that TLE was 12 to 24 hours older (26 cases), and by a median 165 km and 8 minutes when it was more than 24 hours older (9 cases), against a 200 km default corridor. Filter it with ``warnings.filterwarnings("ignore", category=groundtrack.TLEAgeWarning)`` if the TLE is intended.
 

@@ -229,3 +229,29 @@ def test_parse_utc_iso_string_without_offset_is_utc_not_local(monkeypatch):
         monkeypatch.undo()
         time.tzset()
 
+
+def test_run_pipeline_refuses_a_folder_from_another_tle_before_downloading(
+        tmp_path, monkeypatch, shenzhou15_tle):
+    import json
+    import pytest
+    from conftest import make_tle_variant
+
+    monkeypatch.delenv("SPACETRACK_USER", raising=False)
+    monkeypatch.delenv("SPACETRACK_PASS", raising=False)
+    downloads = []
+    monkeypatch.setattr("groundtrack.download.download_boxes", lambda **kw: downloads.append(kw) or {})
+    common = dict(norad_id=56873, start="2024-04-02T08:40:00Z", end="2024-04-02T08:45:00Z",
+                  cache_dir=tmp_path / "cache", output_dir=tmp_path / "out", event_name="ev",
+                  verbose=False, save_tle=False)
+    run_pipeline(tle=shenzhou15_tle, **common)
+    record = (tmp_path / "out" / "ev" / "track_metadata.json").read_text(encoding="utf-8")
+    other = make_tle_variant(*shenzhou15_tle, epoch=EXPECTED - timedelta(hours=5))
+
+    with pytest.raises(ValueError, match="different TLE"):
+        run_pipeline(tle=other, **common)
+
+    assert len(downloads) == 1                       # the refused run downloaded nothing
+    assert (tmp_path / "out" / "ev" / "track_metadata.json").read_text(encoding="utf-8") == record
+    assert json.loads(record)["line1"] == shenzhou15_tle[0]
+    run_pipeline(tle=shenzhou15_tle, **common)       # resuming with the same TLE still works
+    assert len(downloads) == 2

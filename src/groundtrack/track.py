@@ -79,6 +79,22 @@ class _LazySpaceTrackClient:
         self._password = password
         self._client = None
 
+    def close(self):
+        """Log out and close the real client's connection, if one was created."""
+        client = self.__dict__.get("_client")
+        if client is None:
+            return
+        self.__dict__["_client"] = None
+        close = getattr(client, "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception:
+            # The TLE is already in hand; a failed logout must not lose it.
+            # Unclosed, the connection would still be reclaimed at exit.
+            pass
+
     def __getattr__(self, name):
         # Only reached for attributes not set in __init__, i.e. client methods.
         # Private and special names never log in: copy, pickle and introspection
@@ -268,15 +284,22 @@ def _read_supplied_tle(tle, norad_id: int) -> tuple[str, str]:
                 return _tle_catalog_number(pair[0]) == norad_id
             except (ValueError, IndexError):
                 return False
+        # Valid copies first (stable), so a copy of the TLE that differs only in
+        # a damaged checksum or element-set number never wins over a good copy.
+        candidates = sorted((pair for pair in pairs if for_object(pair)),
+                            key=lambda pair: _validate_tle(*pair, norad_id) is not None)
         mine = []
-        for pair in pairs:
+        for pair in candidates:
             # The same TLE listed twice (or from two sources) counts once.
-            if for_object(pair) and not any(_same_orbit(*pair, *kept) for kept in mine):
+            if not any(_same_orbit(*pair, *kept) for kept in mine):
                 mine.append(pair)
         if len(mine) != 1:
+            damaged = sum(_validate_tle(*pair, norad_id) is not None for pair in mine)
             raise ValueError(
                 f"{path} must hold exactly one TLE for NORAD {norad_id}; it holds {len(mine)} "
-                f"(TLEs for other objects are ignored)."
+                f"(TLEs for other objects are ignored)"
+                + (f", of which {damaged} fail the checksum or format check" if damaged else "")
+                + "."
             )
         line1, line2 = mine[0]
     else:
@@ -301,9 +324,10 @@ def _same_orbit(a1: str, a2: str, b1: str, b2: str) -> bool:
 def _save_user_tle(tle_dir: Path, norad_id: int, line1: str, line2: str):
     """
     Save a supplied TLE as ``norad{N}_user_{EPOCH}.tle`` and return
-    ``(path, line1, line2)``. An existing file with the same orbit is reused,
-    and its lines are returned so the path holds exactly the TLE used. Nothing
-    else in the cache, in particular the request record, is touched.
+    ``(path, line1, line2, reused)``. An existing file with the same orbit is
+    reused (``reused`` is True), and its lines are returned so the path holds
+    exactly the TLE used. Nothing else in the cache, in particular the request
+    record, is touched.
     """
     epoch = _tle_epoch_utc(line1).strftime("%Y%m%dT%H%M%SZ")
     path = tle_dir / f"norad{norad_id}_user_{epoch}.tle"
@@ -314,14 +338,79 @@ def _save_user_tle(tle_dir: Path, norad_id: int, line1: str, line2: str):
             old1 = old2 = None
         if (_validate_tle(old1, old2, norad_id) is None
                 and _same_orbit(line1, line2, old1, old2)):
-            return path, old1, old2
+            return path, old1, old2, True
         raise ValueError(
             f"{path} already holds a different TLE for the same epoch (to the second), or "
             f"cannot be read. groundtrack will not overwrite it. If it was wrong, delete it "
             f"and run again."
         )
     _atomic_write_text(path, line1 + "\n" + line2 + "\n")
-    return path, line1, line2
+    return path, line1, line2, False
+
+
+def _read_run_record(folder):
+    """
+    The TLE lines and run parameters recorded in ``folder/track_metadata.json``,
+    or None if the folder has no record yet. A record that cannot be read
+    raises: groundtrack then cannot tell what produced the data in the folder.
+    """
+    path = Path(folder) / "track_metadata.json"
+    if not path.exists():
+        return None
+
+    def when(text):
+        # Python 3.10's fromisoformat does not accept a trailing "Z".
+        return _as_utc(datetime.fromisoformat(text.replace("Z", "+00:00")))
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+        line1, line2 = old["line1"], old["line2"]
+        if not (isinstance(line1, str) and isinstance(line2, str)):
+            raise TypeError("TLE lines are not text")
+        step = old.get("step_seconds")
+        if step is not None and (isinstance(step, bool) or not isinstance(step, (int, float))):
+            raise TypeError("step_seconds is not a number")
+        return {"path": path, "line1": line1, "line2": line2, "step_seconds": step,
+                "start": when(old["analysis_start_utc"]), "end": when(old["analysis_end_utc"])}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError(
+            f"{path} cannot be read, so groundtrack cannot tell which TLE and window "
+            f"produced the data in {Path(folder)}. Use a new event_name (or "
+            f"save_metadata_dir), or delete that folder and run again."
+        ) from None
+
+
+def _refuse_run_folder(record, what: str):
+    folder = record["path"].parent
+    raise ValueError(
+        f"{folder} already holds a run with a different {what} (recorded in "
+        f"{record['path'].name}). Boxes already downloaded there are skipped (and with "
+        f"overwrite_existing=True, boxes the new track no longer covers stay), so the "
+        f"folder would mix data from the earlier track with a record naming the new "
+        f"one. Use a new event_name (or save_metadata_dir), or delete that folder and "
+        f"run again."
+    )
+
+
+def _check_run_window(record, start_utc: datetime, end_utc: datetime, step_seconds) -> None:
+    """Refuse a run folder recorded for another analysis window or time step."""
+    if record is None:
+        return
+    differs = [name for name, bad in (
+        ("window", (record["start"], record["end"]) != (start_utc, end_utc)),
+        ("step_seconds", record["step_seconds"] is not None
+                         and record["step_seconds"] != step_seconds),
+    ) if bad]
+    if differs:
+        _refuse_run_folder(record, " and ".join(differs))
+
+
+def _check_run_tle(record, line1: str, line2: str) -> None:
+    """
+    Refuse a run folder recorded for another TLE. Copies of one TLE that differ
+    only in element-set number and checksum count as the same TLE.
+    """
+    if record is not None and not _same_orbit(line1, line2, record["line1"], record["line2"]):
+        _refuse_run_folder(record, "TLE")
 
 
 def _supply_hint(norad_id: int, tle_dir: Path) -> str:
@@ -914,21 +1003,37 @@ def build_track_from_norad(
     analysis_start_utc = _as_utc(analysis_start_utc)
     analysis_end_utc = _as_utc(analysis_end_utc)
 
+    # A run folder recorded for another window is refused before any TLE is
+    # looked up, saved or requested; its TLE is compared once the TLE is known.
+    run_record = None if save_metadata_dir is None else _read_run_record(save_metadata_dir)
+    _check_run_window(run_record, analysis_start_utc, analysis_end_utc, step_seconds)
+
     if tle is not None:
         # Checked before any folder is created, then used exactly.
         line1, line2 = _read_supplied_tle(tle, norad_id)
         tle_origin, tle_from_cache, cache_path = "user", False, None
+        # Before saving, so a refused run leaves the cache untouched.
+        _check_run_tle(run_record, line1, line2)
         if save_tle:
             tle_dir = _open_tle_cache(base_cache_dir)
-            cache_path, line1, line2 = _save_user_tle(tle_dir, norad_id, line1, line2)
+            cache_path, line1, line2, tle_from_cache = _save_user_tle(
+                tle_dir, norad_id, line1, line2)
     else:
         # Logs in only if the TLE has to be requested; cached runs need no credentials.
         st = _LazySpaceTrackClient(username=username, password=password)
-        tle_dir = _open_tle_cache(base_cache_dir)
-        line1, line2, cache_path, tle_origin, tle_from_cache = _cached_or_requested_tle(
-            st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir,
-            tle_selection,
-        )
+        try:
+            tle_dir = _open_tle_cache(base_cache_dir)
+            line1, line2, cache_path, tle_origin, tle_from_cache = _cached_or_requested_tle(
+                st, norad_id, analysis_start_utc, base_cache_dir, lookback_days, tle_dir,
+                tle_selection,
+            )
+        finally:
+            # Closing logs out; left open, the client is garbage-collected with
+            # a ResourceWarning whose text includes the login identity.
+            st.close()
+        # Only a TLE not cached before is requested first, and it is cached
+        # then, so a rerun under a new event_name needs no second request.
+        _check_run_tle(run_record, line1, line2)
     tle_epoch = _tle_epoch_utc(line1)
     tle_age_hours = (analysis_start_utc - tle_epoch).total_seconds() / 3600.0
     if abs(tle_age_hours) > TLE_AGE_WARNING_HOURS:

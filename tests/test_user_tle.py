@@ -676,3 +676,245 @@ def test_metadata_marks_options_ignored_by_tle(tmp_path, shenzhou15_tle, no_logi
 
 def test_origin_accepts_a_fractional_lookback_in_the_name():
     assert track._tle_origin(Path("norad56873_t020240402T084000Z_lb7.5d.tle"), NORAD) == "space-track"
+
+
+# --------------------------------------------------------------------------- #
+# A run folder never ends up naming a TLE or window that did not produce it
+# --------------------------------------------------------------------------- #
+
+def _meta(folder):
+    return json.loads((folder / "track_metadata.json").read_text(encoding="utf-8"))
+
+
+def test_rerun_with_the_same_tle_and_window_reuses_the_folder(tmp_path, shenzhou15_tle, no_login):
+    run = tmp_path / "run"
+    _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+    _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+
+    assert _meta(run)["line1"] == shenzhou15_tle[0]
+
+
+def test_rerun_with_a_copy_from_another_source_reuses_the_folder(tmp_path, shenzhou15_tle, no_login):
+    l1, l2 = shenzhou15_tle
+    other_source = (_with_checksum(l1[:64] + " 239" + l1[68:]), l2)
+    run = tmp_path / "run"
+    _build(tmp_path, tle=shenzhou15_tle, save_tle=False, save_metadata_dir=run)
+
+    _build(tmp_path, tle=other_source, save_tle=False, save_metadata_dir=run)
+
+    assert _meta(run)["line1"] == other_source[0]
+
+
+def test_rerun_with_a_different_tle_is_refused_before_anything_is_written(
+        tmp_path, shenzhou15_tle, no_login):
+    other = make_tle_variant(*shenzhou15_tle, epoch=T0 - timedelta(hours=5))
+    run = tmp_path / "run"
+    _build(tmp_path / "first", tle=shenzhou15_tle, save_metadata_dir=run)
+    before = _snapshot(tmp_path)
+
+    with pytest.raises(ValueError, match="different TLE.*new event_name"):
+        _build(tmp_path / "second", tle=other, save_metadata_dir=run)
+
+    assert _snapshot(tmp_path) == before            # no record rewritten, no TLE saved
+
+
+def test_rerun_with_a_different_window_is_refused(tmp_path, shenzhou15_tle, no_login):
+    run = tmp_path / "run"
+    _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+    before = _snapshot(run)
+
+    with pytest.raises(ValueError, match="different window"):
+        _build(tmp_path, tle=shenzhou15_tle, minutes=2, save_metadata_dir=run)
+
+    assert _snapshot(run) == before
+
+
+def test_rerun_whose_cached_tle_differs_is_refused(tmp_path, shenzhou15_tle, no_login):
+    # First run with one TLE, then the cache serves another for the same folder.
+    other = make_tle_variant(*shenzhou15_tle, epoch=T0 - timedelta(hours=5))
+    run = tmp_path / "run"
+    _build(tmp_path, tle=shenzhou15_tle, save_tle=False, save_metadata_dir=run)
+    write_legacy_cache_file(tmp_path, NORAD, T0, 7, *other)
+    before = _snapshot(run)
+
+    with pytest.raises(ValueError, match="different TLE"):
+        _build(tmp_path, save_metadata_dir=run)
+
+    assert _snapshot(run) == before
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"line1": "x"}',
+                                     '{"line1": 1, "line2": 2, "analysis_start_utc": "2024-04-02T08:40:00+00:00", '
+                                     '"analysis_end_utc": "2024-04-02T08:41:00+00:00"}'])
+def test_unreadable_run_record_is_refused(tmp_path, shenzhou15_tle, no_login, content):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "track_metadata.json").write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="cannot be read.*new event_name"):
+        _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+
+    assert (run / "track_metadata.json").read_text(encoding="utf-8") == content
+
+
+# --------------------------------------------------------------------------- #
+# The Space-Track client is closed after a request
+# --------------------------------------------------------------------------- #
+
+class _ClosingFake(FakeSpaceTrack):
+    def __init__(self, *args, close_raises=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.closed = 0
+        self._close_raises = close_raises
+
+    def close(self):
+        self.closed += 1
+        if self._close_raises is not None:
+            raise self._close_raises
+
+
+def test_client_is_closed_after_a_request(tmp_path, shenzhou15_tle, monkeypatch):
+    fake = _ClosingFake("\n".join(shenzhou15_tle))
+    monkeypatch.setattr(track, "load_spacetrack_client", lambda **kw: fake)
+
+    _build(tmp_path)
+
+    assert fake.n_requests == 1 and fake.closed == 1
+
+
+def test_client_is_closed_when_the_request_fails(tmp_path, monkeypatch):
+    fake = _ClosingFake("", raises=ConnectionError("down"))
+    monkeypatch.setattr(track, "load_spacetrack_client", lambda **kw: fake)
+
+    with pytest.raises(ConnectionError):
+        _build(tmp_path)
+
+    assert fake.closed == 1
+
+
+def test_a_failed_logout_does_not_lose_the_tle(tmp_path, shenzhou15_tle, monkeypatch):
+    fake = _ClosingFake("\n".join(shenzhou15_tle), close_raises=RuntimeError("logout failed"))
+    monkeypatch.setattr(track, "load_spacetrack_client", lambda **kw: fake)
+
+    result = _build(tmp_path)
+
+    assert result["line1"] == shenzhou15_tle[0] and fake.closed == 1
+
+
+def test_lazy_client_close_without_a_login_does_nothing():
+    lazy = track._LazySpaceTrackClient(username=None, password=None)
+    lazy.close()                                    # never logged in: no client to close
+    assert lazy.__dict__["_client"] is None
+
+
+# --------------------------------------------------------------------------- #
+# Reused saved copies and damaged duplicates
+# --------------------------------------------------------------------------- #
+
+def test_resupplying_a_saved_tle_reports_it_as_from_the_cache(tmp_path, shenzhou15_tle, no_login):
+    l1, l2 = shenzhou15_tle
+    other_source = (_with_checksum(l1[:64] + " 239" + l1[68:]), l2)
+    assert _build(tmp_path, tle=shenzhou15_tle)["tle_from_cache"] is False
+
+    again = _build(tmp_path, tle=shenzhou15_tle)
+    copy = _build(tmp_path, tle=other_source)
+
+    assert again["tle_from_cache"] is True
+    assert copy["tle_from_cache"] is True and copy["line1"] == l1      # the saved copy's lines
+
+
+def test_unsaved_supplied_tle_is_never_from_the_cache(tmp_path, shenzhou15_tle, no_login):
+    _build(tmp_path, tle=shenzhou15_tle)
+    assert _build(tmp_path, tle=shenzhou15_tle, save_tle=False)["tle_from_cache"] is False
+
+
+@pytest.mark.parametrize("damaged_first", [True, False])
+def test_file_with_a_damaged_copy_uses_the_good_copy(tmp_path, shenzhou15_tle, no_login, damaged_first):
+    l1, l2 = shenzhou15_tle
+    damaged = (l1[:68] + str((int(l1[68]) + 1) % 10), l2)
+    pairs = [damaged, shenzhou15_tle] if damaged_first else [shenzhou15_tle, damaged]
+    source = tmp_path / "pasted.tle"
+    source.write_text("\n".join(line for pair in pairs for line in pair) + "\n", encoding="utf-8")
+
+    result = _build(tmp_path / "cache", tle=source, save_tle=False)
+
+    assert (result["line1"], result["line2"]) == shenzhou15_tle
+
+
+def test_file_with_only_a_damaged_copy_is_still_refused(tmp_path, shenzhou15_tle, no_login):
+    l1, l2 = shenzhou15_tle
+    source = tmp_path / "pasted.tle"
+    source.write_text(l1[:68] + str((int(l1[68]) + 1) % 10) + "\n" + l2 + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="checksum"):
+        _build(tmp_path / "cache", tle=source, save_tle=False)
+
+
+def test_folder_for_another_window_is_refused_before_any_request(tmp_path, shenzhou15_tle, monkeypatch):
+    run = tmp_path / "run"
+    _build(tmp_path / "first", tle=shenzhou15_tle, save_tle=False, save_metadata_dir=run)
+    fake = _counting_client(monkeypatch, "\n".join(shenzhou15_tle))
+
+    with pytest.raises(ValueError, match="different window"):
+        _build(tmp_path / "cache", minutes=2, save_metadata_dir=run)
+
+    assert fake.n_requests == 0
+    assert not (tmp_path / "cache").exists()        # no TLE cache created, nothing requested
+
+
+def test_tle_refused_after_a_request_needs_no_second_request(tmp_path, shenzhou15_tle, monkeypatch):
+    other = make_tle_variant(*shenzhou15_tle, epoch=T0 - timedelta(hours=5))
+    run = tmp_path / "run"
+    _build(tmp_path / "first", tle=other, save_tle=False, save_metadata_dir=run)
+    fake = _counting_client(monkeypatch, "\n".join(shenzhou15_tle))
+
+    with pytest.raises(ValueError, match="different TLE.*overwrite_existing=True"):
+        _build(tmp_path / "cache", save_metadata_dir=run)
+    result = _build(tmp_path / "cache", save_metadata_dir=tmp_path / "new_run")
+
+    assert fake.n_requests == 1 and result["tle_from_cache"] is True
+
+
+def test_folder_for_another_step_is_refused_and_old_records_without_one_pass(
+        tmp_path, shenzhou15_tle, no_login):
+    run = tmp_path / "run"
+    _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+    with pytest.raises(ValueError, match="different step_seconds"):
+        _build(tmp_path, tle=shenzhou15_tle, step_seconds=2, save_metadata_dir=run)
+
+    record = _meta(run)
+    del record["step_seconds"]
+    (run / "track_metadata.json").write_text(json.dumps(record), encoding="utf-8")
+    _build(tmp_path, tle=shenzhou15_tle, step_seconds=2, save_metadata_dir=run)
+
+
+def test_run_record_with_z_times_is_read(tmp_path, shenzhou15_tle, no_login):
+    run = tmp_path / "run"
+    _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+    record = _meta(run)
+    record["analysis_start_utc"] = "2024-04-02T08:40:00Z"
+    record["analysis_end_utc"] = "2024-04-02T08:41:00Z"
+    (run / "track_metadata.json").write_text(json.dumps(record), encoding="utf-8")
+
+    _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+
+
+def test_run_record_with_a_non_numeric_step_is_refused(tmp_path, shenzhou15_tle, no_login):
+    run = tmp_path / "run"
+    _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+    record = _meta(run)
+    record["step_seconds"] = "1"
+    (run / "track_metadata.json").write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="cannot be read"):
+        _build(tmp_path, tle=shenzhou15_tle, save_metadata_dir=run)
+
+
+def test_file_with_a_copy_damaged_in_its_elements_names_the_damage(tmp_path, shenzhou15_tle, no_login):
+    l1, l2 = shenzhou15_tle
+    body = l1[:40] + str((int(l1[40]) + 1) % 10) + l1[41:]             # checksum now wrong
+    source = tmp_path / "pasted.tle"
+    source.write_text("\n".join([body, l2, l1, l2]) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="holds 2 .*1 fail the checksum"):
+        _build(tmp_path / "cache", tle=source, save_tle=False)
