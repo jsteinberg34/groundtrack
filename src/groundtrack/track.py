@@ -35,7 +35,8 @@ SPACETRACK_DOCS_URL = "https://groundtrack.readthedocs.io/en/latest/spacetrack.h
 
 # A TLE whose epoch is further than this from the analysis start triggers
 # TLEAgeWarning. Among 317 re-entries in 2025, the TLE groundtrack picked was
-# this old in 8 cases (2.5%); a TLE more than a day older than the one picked
+# this far from the window start in 8 cases (2.5%). Separately, where the TLE
+# before the one picked was more than a day older (9 cases), using it instead
 # moved the ground track by a median 165 km.
 TLE_AGE_WARNING_HOURS = 24.0
 
