@@ -46,11 +46,16 @@ TILING_PARAMS = dict(
     skip_ocean=False,   # pin historical behavior; box_000 is over the Pacific
 )
 GOLDEN_N_BOXES = 35
+# Corridor-sized boxes (0.8.0). box_000 holds the track's first point, so its
+# west and south edges are the end cap around that point: 100 km of arc at
+# latitude 27.2 is 1.011 deg of longitude (asin(sin d / cos lat)) and 0.899 deg
+# of latitude. Before 0.8.0 the box was the chunk's extent padded in latitude
+# only: lat 26.298502 to 29.637712, lon -133.996198 to -131.402716.
 GOLDEN_BOX0_BOUNDS = dict(
     lat_min=26.298502,
-    lat_max=29.637712,
-    lon_min=-133.996198,
-    lon_max=-131.402716,
+    lat_max=29.489512,
+    lon_min=-135.007326,
+    lon_max=-130.844712,
 )
 
 
@@ -132,7 +137,7 @@ def test_real_geometry_downloads_each_station_at_most_once(
 
     stations = _stations_on_track(track)
     monkeypatch.setattr(
-        "groundtrack.download.Client", lambda name: FakeFDSNClient(stations)
+        "groundtrack.download.Client", lambda name, **kw: FakeFDSNClient(stations)
     )
     monkeypatch.setattr("groundtrack.download.MassDownloader", FakeMassDownloader)
 
@@ -172,7 +177,7 @@ def test_real_geometry_station_set_matches_across_concurrency(
     stations = _stations_on_track(track)
 
     monkeypatch.setattr(
-        "groundtrack.download.Client", lambda name: FakeFDSNClient(stations)
+        "groundtrack.download.Client", lambda name, **kw: FakeFDSNClient(stations)
     )
     monkeypatch.setattr("groundtrack.download.MassDownloader", FakeMassDownloader)
 

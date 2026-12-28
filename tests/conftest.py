@@ -335,8 +335,12 @@ class FakeMassDownloader:
                     net, sta, "", channel,
                     restrictions.starttime, restrictions.endtime,
                 )
-                if not path:
+                # As ObsPy 1.5.0 (mass_downloader/utils.py get_mseed_filename):
+                # True means skip; anything but a path raises and ends the request.
+                if path is True:
                     continue
+                if not isinstance(path, (str, bytes)):
+                    raise TypeError("'%s' is not a filepath." % str(path))
                 _write_min_mseed(path, net, sta, channel)
 
                 if stationxml_storage:

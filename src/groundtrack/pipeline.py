@@ -55,7 +55,7 @@ def run_pipeline(
     step_seconds: int = 1,
     # --- Tiling ---
     chunk_km: float = 300.0,
-    overlap_km: float = 50.0,
+    overlap_km: float = 0.0,
     corridor_km: float = DEFAULT_CORRIDOR_KM,
     pre_pad_minutes: float = 2.0,
     post_pad_minutes: float | None = None,

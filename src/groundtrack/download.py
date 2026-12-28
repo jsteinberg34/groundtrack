@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import functools
+import http.client
 import json
+import socket
 import threading
+import urllib.request
 import warnings
+from urllib.parse import quote_plus
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -228,6 +232,141 @@ def _split_obtainable(
 MAX_WORKERS_CAP = 10
 
 
+# Longest wait, in seconds, to open a connection to one address of a provider.
+# A provider host can resolve to several addresses; when one never answers,
+# the operating system gives up only after its own limit (75 s on macOS), and
+# every request that tries it waits that long before reaching a working
+# address. That stalled every slow benchmark run on 2026-12-27 (NRCAN). Past
+# this limit the next address is tried. Only connecting is limited: once
+# connected, a reply may take as long as the client's own timeout (ObsPy's
+# 120 s), so a slow but working server is never cut off.
+CONNECT_TIMEOUT_S = 10.0
+
+
+# The address that last accepted a connection, per (host, port), for this
+# process. A provider host can resolve to several addresses with one of them
+# not answering (NRCAN on 2026-12-27); trying every address in DNS order would
+# pay CONNECT_TIMEOUT_S on that one for every new connection, about 11 times a
+# run. Trying the last address that worked first pays it once.
+_PREFERRED_ADDRESS: dict = {}
+
+
+def _open_socket(address, source_address=None):
+    """
+    Connect to (host, port), giving each address CONNECT_TIMEOUT_S, starting
+    with the address that last worked for this host and port.
+    """
+    host, port = address[0], address[1]
+    key = (host, port)
+    preferred = _PREFERRED_ADDRESS.get(key)
+    candidates = [preferred] if preferred is not None else []
+    last_error = None
+    for i in range(2):
+        if i == 1:
+            candidates = [(fam, typ, proto, sa) for fam, typ, proto, _, sa
+                          in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+                          if (fam, typ, proto, sa) != preferred]
+        for fam, typ, proto, sa in candidates:
+            sock = None
+            try:
+                sock = socket.socket(fam, typ, proto)
+                sock.settimeout(CONNECT_TIMEOUT_S)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sa)
+                _PREFERRED_ADDRESS[key] = (fam, typ, proto, sa)
+                return sock
+            except OSError as e:
+                last_error = e
+                if sock is not None:
+                    sock.close()
+                if (fam, typ, proto, sa) == preferred:
+                    _PREFERRED_ADDRESS.pop(key, None)
+    if last_error is not None:
+        raise last_error
+    raise OSError(f"getaddrinfo returned no addresses for {host}")
+
+
+def _connect_limited(connection_cls):
+    """An http.client connection class whose connect step gives up after CONNECT_TIMEOUT_S per address."""
+
+    class Limited(connection_cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+
+            def create(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, **kw):
+                # Each address the host resolves to gets CONNECT_TIMEOUT_S, so a
+                # dead one costs at most that, and only until another works.
+                sock = _open_socket(address, source_address)
+                # Then reads use the client's own timeout, unchanged.
+                sock.settimeout(None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout)
+                return sock
+
+            self._create_connection = create
+
+    Limited.__name__ = f"ConnectLimited{connection_cls.__name__}"
+    return Limited
+
+
+_LimitedHTTPConnection = _connect_limited(http.client.HTTPConnection)
+_LimitedHTTPSConnection = _connect_limited(http.client.HTTPSConnection)
+
+
+class _LimitedHTTPHandler(urllib.request.HTTPHandler):
+    handler_order = 499            # ahead of urllib's default HTTPHandler (500)
+
+    def http_open(self, req):
+        return self.do_open(_LimitedHTTPConnection, req)
+
+
+class _LimitedHTTPSHandler(urllib.request.HTTPSHandler):
+    handler_order = 499            # ahead of urllib's default HTTPSHandler (500)
+
+    def https_open(self, req):
+        return self.do_open(_LimitedHTTPSConnection, req, context=self._context)
+
+
+def _new_client(provider_name: str):
+    """
+    Build an FDSN client whose connections give up on a dead address after
+    CONNECT_TIMEOUT_S.
+
+    Service discovery is deferred until the limited handlers are installed, so
+    discovery's own requests get the same limit. Every later request (station
+    queries, MassDownloader's availability, waveform and StationXML requests)
+    goes through the client's opener and so does too.
+    """
+    client = Client(provider_name, _discover_services=False)
+    opener = getattr(client, "_url_opener", None)
+    if opener is not None:
+        opener.add_handler(_LimitedHTTPHandler())
+        opener.add_handler(_LimitedHTTPSHandler())
+    discover = getattr(client, "_discover_services", None)
+    if callable(discover):
+        discover()
+    return client
+
+
+# Longest availability URL one download request may send, in bytes.
+# MassDownloader asks each provider for availability with a GET whose station=
+# and network= values list every code in the request, and providers reject a
+# URL past their own length limit: KNMI and ORFEUS at about 2.2 KB (HTTP 403,
+# reported by ObsPy as "Authentication failed"), EPOSFR about 4.1 KB (414),
+# EarthScope about 7 KB (400), AUSPASS about 8.2 KB (414). MassDownloader then
+# skips that provider for the whole box without failing the run. The FDSN web
+# service specification caps request URIs at 2000 bytes, so a box whose
+# estimated URL is longer is downloaded in parts that each fit.
+MAX_REQUEST_URL_BYTES = 2000
+
+# Bytes of an availability URL other than its network= and station= values.
+# Measured with ObsPy 1.5.0's own URL builder for every provider in INVENTORY
+# plus EARTHSCOPE: the longest (LMU) is 336 bytes with 19-character float
+# bounds. The 400 used here also covers the longest float ObsPy can print
+# (23 characters per bound, +16) and a base URL up to 48 bytes longer than
+# LMU's, so the estimate is never below the real URL.
+_URL_FIXED_OVERHEAD_BYTES = 400
+
+
 # Every client method a run uses to reach a provider: get_stations for the
 # inventory stage and MassDownloader's availability query, the bulk pair for
 # MassDownloader's waveform and StationXML downloads. As of ObsPy 1.5.0
@@ -345,6 +484,45 @@ def _claim_stations(kept_stations, claimed: set, claim_lock) -> list[dict]:
     return mine
 
 
+def _request_url_bytes(networks, codes) -> int:
+    """Estimated availability URL length for one request, never below the real one."""
+    return (
+        _URL_FIXED_OVERHEAD_BYTES
+        + len(quote_plus(",".join(sorted(networks))))
+        + len(quote_plus(",".join(sorted(codes))))
+    )
+
+
+def _station_groups(stations, budget: int | None = None) -> list[list[dict]]:
+    """
+    Split a box's claimed stations into parts whose request URL any provider accepts.
+
+    A box whose whole list fits the budget stays one part, so it is requested
+    exactly as before. Larger boxes are sorted by network and station and cut
+    into consecutive parts, a new part starting whenever the next station would
+    push the estimated URL over the budget. Sorting keeps each part's network=
+    list short too: ObsPy matches every listed network against every listed
+    station, and fewer networks per part means fewer matches the box never
+    claimed. A single station too long for the budget on its own still gets
+    its own part.
+    """
+    budget = MAX_REQUEST_URL_BYTES if budget is None else budget
+    stations = list(stations)
+    if _request_url_bytes({s["network"] for s in stations}, {s["station"] for s in stations}) <= budget:
+        return [stations]
+    ordered = sorted(stations, key=lambda s: (s["network"], s["station"]))
+    groups, current, nets, codes = [], [], set(), set()
+    for s in ordered:
+        if current and _request_url_bytes(nets | {s["network"]}, codes | {s["station"]}) > budget:
+            groups.append(current)
+            current, nets, codes = [], set(), set()
+        current.append(s)
+        nets.add(s["network"])
+        codes.add(s["station"])
+    groups.append(current)
+    return groups
+
+
 def _release_unwritten_claims(mine, wav_dir: Path, claimed: set, claim_lock) -> list[dict]:
     """
     Hand back claims for stations that never reached disk. Returns those stations.
@@ -374,15 +552,20 @@ def _make_mseed_storage(approved_stations: set[tuple[str, str]], wav_dir: Path):
     Build a callable for MassDownloader's mseed_storage parameter.
 
     MassDownloader calls this once per channel/time-interval it considers
-    downloading. Returning a file path means "download here"; returning
-    None means "skip this station entirely."
+    downloading. Returning a file path means "download here"; returning True
+    means "skip this interval" (ObsPy marks it IGNORE and fetches neither its
+    waveform nor its StationXML). Anything else makes MassDownloader raise
+    TypeError and abandon the whole request, so a station this box did not
+    claim must get True, never None: ObsPy matches every requested network
+    against every requested station, so a request can return stations that
+    another box, or another part of this box, claimed.
 
     We use this to enforce the corridor distance filter: only stations
     that passed Phase 1 filtering are in approved_stations.
     """
     def storage(network, station, location, channel, starttime, endtime):
         if (network, station) not in approved_stations:
-            return None
+            return True
         loc = location if location else ""
         return str(wav_dir / f"{network}.{station}.{loc}.{channel}.mseed")
 
@@ -564,26 +747,15 @@ def _process_one_box(
     # ------------------------------------------------------------
     # Stage 3: bulk waveform download via MassDownloader
     # ------------------------------------------------------------
-    approved = {_station_key(s) for s in mine}
     download_error = None
+    groups = _station_groups(mine) if mine else []
 
-    if approved:
+    if groups:
         domain = RectangularDomain(
             minlatitude=req["lat_min"],
             maxlatitude=req["lat_max"],
             minlongitude=req["lon_min"],
             maxlongitude=req["lon_max"],
-        )
-
-        restrictions = Restrictions(
-            starttime=UTCDateTime(req["t_start_utc"]),
-            endtime=UTCDateTime(req["t_end_utc"]),
-            network=",".join(sorted({s["network"] for s in mine})),
-            station=",".join(sorted({s["station"] for s in mine})),
-            channel_priorities=list(channel_priorities),
-            location_priorities=list(location_priorities),
-            reject_channels_with_gaps=True,
-            minimum_length=0.9,
         )
 
         # Pass already-initialized Client objects rather than names: ObsPy's
@@ -596,25 +768,39 @@ def _process_one_box(
             for name in box_providers
             if name in clients and serves_waveforms(name)
         ]
-        mdl = MassDownloader(providers=download_clients)
-
-        try:
-            mdl.download(
-                domain,
-                restrictions,
-                mseed_storage=_make_mseed_storage(approved, wav_dir),
-                stationxml_storage=str(inv_dir / "{network}.{station}.xml"),
-                threads_per_client=threads_per_client,
+        errors = []
+        for group in groups:
+            restrictions = Restrictions(
+                starttime=UTCDateTime(req["t_start_utc"]),
+                endtime=UTCDateTime(req["t_end_utc"]),
+                network=",".join(sorted({s["network"] for s in group})),
+                station=",".join(sorted({s["station"] for s in group})),
+                channel_priorities=list(channel_priorities),
+                location_priorities=list(location_priorities),
+                reject_channels_with_gaps=True,
+                minimum_length=0.9,
             )
-        except Exception as e:
-            download_error = repr(e)
-            if verbose:
-                print(f"    MassDownloader error: {download_error}")
-            # Anything we claimed but never wrote goes back, so a box that has
-            # not claimed yet can still reach it.
-            released = _release_unwritten_claims(mine, wav_dir, claimed, claim_lock)
-            if verbose and released:
-                print(f"    released {len(released)} unwritten claims from {box_id}")
+            mdl = MassDownloader(providers=download_clients)
+
+            try:
+                mdl.download(
+                    domain,
+                    restrictions,
+                    mseed_storage=_make_mseed_storage({_station_key(s) for s in group}, wav_dir),
+                    stationxml_storage=str(inv_dir / "{network}.{station}.xml"),
+                    threads_per_client=threads_per_client,
+                )
+            except Exception as e:
+                errors.append(repr(e))
+                if verbose:
+                    print(f"    MassDownloader error: {errors[-1]}")
+                # Anything this part claimed but never wrote goes back, so a box
+                # that has not claimed yet can still reach it.
+                released = _release_unwritten_claims(group, wav_dir, claimed, claim_lock)
+                if verbose and released:
+                    print(f"    released {len(released)} unwritten claims from {box_id}")
+        if errors:
+            download_error = errors[0] if len(errors) == 1 else "; ".join(errors)
 
     # Stations we took responsibility for but have no file for. Recorded rather
     # than inferred from a missing file, so a station lost this way is visible.
@@ -655,6 +841,10 @@ def _process_one_box(
         "providers_skipped_by_region": skipped_by_region(
             req, box_providers, auto=auto_selection
         ),
+        # How many download requests the box was sent in (1 unless its claimed
+        # list would make a URL longer than MAX_REQUEST_URL_BYTES; 0 if it
+        # claimed none).
+        "request_parts": len(groups),
         "mseed_files": new_mseed,
         "stationxml_files": new_xml,
     }
@@ -817,9 +1007,21 @@ def download_boxes(
     # them. Clients without a base_url (test fakes) fall back to their name.
     clients = {}
     permits_by_server: dict[str, threading.BoundedSemaphore] = {}
-    for provider_name in provider_names:
+    # Service discovery is a few requests per provider; building the clients
+    # side by side instead of one after another saves seconds per run.
+    def _build(name):
         try:
-            client = Client(provider_name)
+            return name, _new_client(name), None
+        except Exception as e:
+            return name, None, e
+
+    with ThreadPoolExecutor(max_workers=max(1, len(provider_names))) as pool:
+        built = list(pool.map(_build, provider_names))
+
+    for provider_name, client, error in built:
+        try:
+            if error is not None:
+                raise error
             server = getattr(client, "base_url", None) or provider_name
             permits = permits_by_server.setdefault(
                 server, threading.BoundedSemaphore(PROVIDER_CONCURRENCY_LIMIT)
@@ -972,6 +1174,7 @@ def download_boxes(
         "max_workers": n_workers,
         "threads_per_client": threads_per_client,
         "provider_concurrency_limit": PROVIDER_CONCURRENCY_LIMIT,
+        "max_request_url_bytes": MAX_REQUEST_URL_BYTES,
         # Distinct stations this run took ownership of. Not every claim yields a
         # file -- a provider can decline an individual station without raising --
         # so per-box "claimed_not_downloaded" records the shortfall.

@@ -230,7 +230,7 @@ def test_skip_ocean_false_returns_all_boxes(equator_track):
     # skip_ocean=False must reproduce the pre-filter box count exactly.
     all_boxes = track_to_box_windows(equator_track, skip_ocean=False)
     default_no_skip = track_to_box_windows(
-        equator_track, chunk_km=300.0, overlap_km=50.0, corridor_km=100.0,
+        equator_track, chunk_km=300.0, overlap_km=0.0, corridor_km=100.0,  # 0.8.0 default overlap
         pre_pad_minutes=2, post_pad_minutes=13, skip_ocean=False,
     )
     assert len(all_boxes) == len(default_no_skip)

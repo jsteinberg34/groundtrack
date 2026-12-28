@@ -154,6 +154,12 @@ def filter_ocean_boxes(windows, grid_n=5):
     drops any box where every point is ocean. Boxes that contain at least
     one land point are kept.
 
+    track_to_box_windows(skip_ocean=True) applies this to each box's stretch
+    of track padded by corridor_km in latitude only, before the box is sized
+    to the corridor, so the same boxes are skipped as before 0.8.0. Applied to
+    the corridor-sized boxes it returns, it judges the larger footprint and
+    can keep a few more.
+
     Antimeridian-crossing boxes (lon_min > lon_max) are handled by splitting
     the longitude sample into two half-ranges either side of 180°, rather
     than using a single linspace which would sweep the globe in the wrong
@@ -196,10 +202,187 @@ def pad_window(t_enter, t_exit, pre_pad_minutes, post_pad_minutes):
     )
 
 
+# --------------------------------------------------------------------------- #
+# Corridor-sized boxes
+#
+# The station filter keeps every station within corridor_km of the track
+# (great-circle distance to its nearest point, including beyond the track's
+# first and last points), so a box must hold that whole corridor or the
+# stations it misses are never queried. Padding a chunk's lat/lon extent by
+# corridor_km in latitude only does that solely for a track heading due east
+# or west; for any other heading the corridor's corners stick out of the box.
+# --------------------------------------------------------------------------- #
+
+_EARTH_RADIUS_KM = 6371.0
+
+# Chunk points further apart than this are interpolated before a box is sized.
+# Coverage is guaranteed at the points, so a coarse track (tens of km between
+# points) could leave slivers between them at high latitude. The pipeline's
+# 1 s track is about 7.4 km apart and never needs it.
+_MAX_SIZING_STEP_KM = 10.0
+
+# Added to every edge of a corridor-sized box (about 11 m), so a station at
+# exactly corridor_km is not lost to floating-point rounding between the box
+# bounds and the station filter's own distance calculation.
+_EDGE_MARGIN_DEG = 1e-4
+
+# Near a pole the track's heading turns quickly, so the track's highest point
+# (and its closest approach to the pole) can fall between sampled points far
+# enough to matter. A stretch with a point within corridor_km plus this of a
+# pole is sized from a track interpolated to _POLAR_STEP_KM.
+_POLAR_ZONE_KM = 300.0
+_POLAR_STEP_KM = 0.5
+
+
+def _destination(lat_deg, lon_deg, azimuth_deg, dist_km):
+    """Great-circle destination point; the longitude is not wrapped."""
+    lat = np.radians(lat_deg)
+    lon = np.radians(lon_deg)
+    az = np.radians(azimuth_deg)
+    d = dist_km / _EARTH_RADIUS_KM
+    lat2 = np.arcsin(np.sin(lat) * np.cos(d) + np.cos(lat) * np.sin(d) * np.cos(az))
+    lon2 = lon + np.arctan2(np.sin(az) * np.sin(d) * np.cos(lat),
+                            np.cos(d) - np.sin(lat) * np.sin(lat2))
+    return np.degrees(lat2), np.degrees(lon2)
+
+
+def _azimuth(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
+    """Initial great-circle bearing from point 1 to point 2, in degrees."""
+    lat1, lat2 = np.radians(lat1_deg), np.radians(lat2_deg)
+    dlon = np.radians(np.asarray(lon2_deg) - np.asarray(lon1_deg))
+    return np.degrees(np.arctan2(
+        np.sin(dlon) * np.cos(lat2),
+        np.cos(lat1) * np.sin(lat2) - np.sin(lat1) * np.cos(lat2) * np.cos(dlon),
+    ))
+
+
+def _unit_vectors(lat_deg, lon_deg):
+    lat, lon = np.radians(lat_deg), np.radians(lon_deg)
+    return np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], axis=-1)
+
+
+def _densify(lats, lons, max_step_km):
+    """Insert great-circle points so consecutive points are at most max_step_km apart."""
+    v = _unit_vectors(lats, lons)
+    out_lat, out_lon = [float(lats[0])], [float(lons[0])]
+    for i in range(len(lats) - 1):
+        a, b = v[i], v[i + 1]
+        omega = float(np.arccos(np.clip(np.dot(a, b), -1.0, 1.0)))
+        n = int(np.ceil(omega * _EARTH_RADIUS_KM / max_step_km))
+        for k in range(1, n):
+            f = k / n
+            p = (np.sin((1 - f) * omega) * a + np.sin(f * omega) * b) / np.sin(omega)
+            out_lat.append(float(np.degrees(np.arcsin(np.clip(p[2], -1.0, 1.0)))))
+            out_lon.append(float(np.degrees(np.arctan2(p[1], p[0]))))
+        out_lat.append(float(lats[i + 1]))
+        out_lon.append(float(lons[i + 1]))
+    return np.array(out_lat), np.array(out_lon)
+
+
+def corridor_box_bounds(track, first_index, last_index, corridor_km):
+    """
+    Smallest lat/lon rectangle holding the corridor of one stretch of track.
+
+    Returns (lat_min, lat_max, lon_min, lon_max); lon_min > lon_max means the
+    box crosses the antimeridian, as elsewhere in this module.
+
+    The rectangle holds every point within corridor_km of track[first_index]
+    to track[last_index], measured at right angles to the track, so each edge
+    passes through the corridor's furthest point in that direction. Three
+    additions keep that exact:
+
+    - Latitude peak: the right-angle offset from a point can reach its highest
+      (or lowest) latitude partway along it, which then sets the edge.
+    - End caps: the stretch holding the track's first (last) point also holds
+      the circle of radius corridor_km around that point, because the station
+      filter keeps stations beyond the track's ends as well.
+    - Poles: a stretch with a point within corridor_km of a pole gets a box
+      reaching that pole across all longitudes.
+    """
+    pts = track[first_index:last_index + 1]
+    lats = np.array([p.lat for p in pts], dtype=float)
+    lons = np.array([wrap_lon_deg(p.lon) for p in pts], dtype=float)
+    d = corridor_km / _EARTH_RADIUS_KM
+    d_deg = float(np.degrees(d))
+
+    if len(lats) == 1:
+        # A one-point stretch still needs a heading: borrow a neighbour.
+        j = last_index + 1 if last_index + 1 < len(track) else first_index - 1
+        nb_lat, nb_lon = track[j].lat, wrap_lon_deg(track[j].lon)
+        if j > last_index:
+            lats, lons = np.r_[lats, nb_lat], np.r_[lons, nb_lon]
+        else:
+            lats, lons = np.r_[nb_lat, lats], np.r_[nb_lon, lons]
+
+    seg = np.arccos(np.clip(np.sum(
+        _unit_vectors(lats[:-1], lons[:-1]) * _unit_vectors(lats[1:], lons[1:]), axis=-1), -1.0, 1.0))
+    polar = bool(np.any(np.radians(90.0 - np.abs(lats)) * _EARTH_RADIUS_KM <= corridor_km + _POLAR_ZONE_KM))
+    step = _POLAR_STEP_KM if polar else _MAX_SIZING_STEP_KM
+    if float(seg.max()) * _EARTH_RADIUS_KM > step:
+        lats, lons = _densify(lats, lons, step)
+
+    # Between two samples the track can pass closer to a pole than either
+    # sample, by at most (step/2)^2 / (2 * radius of the turn); allowing the
+    # half step itself is a safe over-estimate. A box that reaches the pole a
+    # few hundred metres early only spans longitudes it did not need to.
+    tol = (step / 2.0) / _EARTH_RADIUS_KM if polar else 0.0
+    near_pole = np.radians(90.0 - np.abs(lats)) <= d + tol
+    if near_pole.any():
+        # Every longitude meets at the pole, so the box spans them all.
+        north = bool(np.any(near_pole & (lats > 0)))
+        south = bool(np.any(near_pole & (lats < 0)))
+        lat_min = -90.0 if south else float(max(-90.0, lats.min() - d_deg - _EDGE_MARGIN_DEG))
+        lat_max = 90.0 if north else float(min(90.0, lats.max() + d_deg + _EDGE_MARGIN_DEG))
+        return lat_min, lat_max, -180.0, 180.0
+
+    # Heading at each point: towards the next point; the last point looks back
+    # at the previous one (reversed heading, same right angles).
+    az = np.empty_like(lats)
+    az[:-1] = _azimuth(lats[:-1], lons[:-1], lats[1:], lons[1:])
+    az[-1] = _azimuth(lats[-1], lons[-1], lats[-2], lons[-2])
+
+    all_lats, all_lons = [lats], [lons]
+    if polar:
+        # Near a pole the corridor's furthest point towards it is due
+        # poleward of the track's highest (lowest) point, which right-angle
+        # offsets from nearby samples can miss by kilometres; that point is
+        # within corridor_km of the track, so the box holds it.
+        all_lats.append(np.array([lats.max() + d_deg, lats.min() - d_deg]))
+    for side in (90.0, -90.0):
+        a = az + side
+        la2, lo2 = _destination(lats, lons, a, corridor_km)
+        all_lats.append(la2)
+        all_lons.append(lo2)
+        # sin(lat(s)) = sin(lat0) cos(s) + cos(lat0) sin(s) cos(a) peaks at
+        # s* = atan2(cos(a) cos(lat0), sin(lat0)); inside (0, d) it sets an edge.
+        p0, a0 = np.radians(lats), np.radians(a)
+        s_star = np.arctan2(np.cos(a0) * np.cos(p0), np.sin(p0))
+        s_star = np.where(s_star < 0, s_star + np.pi, s_star)
+        inner = (s_star > 0) & (s_star < d)
+        if inner.any():
+            all_lats.append(np.degrees(np.arcsin(
+                np.sin(p0[inner]) * np.cos(s_star[inner])
+                + np.cos(p0[inner]) * np.sin(s_star[inner]) * np.cos(a0[inner]))))
+
+    ends = ([track[0]] if first_index == 0 else []) + ([track[-1]] if last_index == len(track) - 1 else [])
+    for e in ends:
+        # Exact east-west reach of a circle of angular radius d (the point is
+        # not near a pole here, so sin(d) / cos(lat) < 1).
+        half = float(np.degrees(np.arcsin(np.sin(d) / np.cos(np.radians(e.lat)))))
+        all_lats.append(np.array([e.lat - d_deg, e.lat + d_deg]))
+        all_lons.append(np.array([wrap_lon_deg(e.lon) - half, wrap_lon_deg(e.lon) + half]))
+
+    L = np.concatenate(all_lats)
+    lon_min, lon_max = lon_bounds_dateline_safe(np.concatenate(all_lons))
+    m = _EDGE_MARGIN_DEG
+    return (float(max(-90.0, L.min() - m)), float(min(90.0, L.max() + m)),
+            float(wrap_lon_deg(lon_min - m)), float(wrap_lon_deg(lon_max + m)))
+
+
 def track_to_box_windows(
     track,
     chunk_km=300.0,
-    overlap_km=50.0,
+    overlap_km=0.0,
     corridor_km=DEFAULT_CORRIDOR_KM,
     pre_pad_minutes=2,
     post_pad_minutes=None,
@@ -208,13 +391,19 @@ def track_to_box_windows(
     margin_seconds=DEFAULT_MARGIN_SECONDS,
 ):
     """
-    Build overlapping along-track chunks of approximately chunk_km, with
-    overlap_km between neighboring chunks.
+    Build along-track chunks of approximately chunk_km, with overlap_km of
+    track shared between neighboring chunks.
 
     Each chunk becomes one candidate download box:
-      - along-track extent comes from the chunk points
-      - cross-track extent comes from corridor_km padding
+      - the box is the smallest lat/lon rectangle holding every point within
+        corridor_km of the chunk (see corridor_box_bounds); the first and last
+        boxes also hold the corridor beyond the track's ends
       - time window comes from first/last point in chunk plus time padding
+
+    With skip_ocean, open-ocean boxes are dropped first, judged on the chunk's
+    lat/lon extent padded by corridor_km in latitude only (the box shape
+    before corridor sizing), so the same boxes are skipped as in releases
+    that used that shape.
 
     post_pad_minutes defaults to None, meaning derive it from corridor_km,
     celerity_km_s and margin_seconds via derive_post_pad_minutes(). Passing an
@@ -343,6 +532,14 @@ def track_to_box_windows(
 
     if skip_ocean:
         windows = filter_ocean_boxes(windows)
+
+    # Resize each surviving box to hold its chunk's whole corridor.
+    for w in windows:
+        lat_min, lat_max, lon_min, lon_max = corridor_box_bounds(
+            track, w.first_track_index, w.last_track_index, corridor_km
+        )
+        w.box = GeoBox(lat_min=lat_min, lat_max=lat_max, lon_min=lon_min,
+                       lon_max=lon_max, box_index=w.box.box_index)
 
     return windows
 
